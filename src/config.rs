@@ -43,3 +43,75 @@ impl Config {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_valid() {
+        let cfg = Config::default();
+
+        assert_eq!(cfg.buffer_duration, Duration::from_secs(30));
+        assert_eq!(cfg.max_buffer_bytes, 256 * 1024 * 1024);
+        assert_eq!(cfg.fps, 60);
+        assert_eq!(cfg.bitrate_kbps, 12_000);
+        assert_eq!(cfg.output_dir, PathBuf::from("clips"));
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_zero_buffer_duration() {
+        let cfg = Config {
+            buffer_duration: Duration::ZERO,
+            ..Config::default()
+        };
+
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("buffer_duration"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_zero_max_buffer_bytes() {
+        let cfg = Config {
+            max_buffer_bytes: 0,
+            ..Config::default()
+        };
+
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("max_buffer_bytes"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_zero_fps() {
+        let cfg = Config {
+            fps: 0,
+            ..Config::default()
+        };
+
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("fps"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_zero_bitrate() {
+        let cfg = Config {
+            bitrate_kbps: 0,
+            ..Config::default()
+        };
+
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("bitrate_kbps"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_empty_output_dir() {
+        let cfg = Config {
+            output_dir: PathBuf::new(),
+            ..Config::default()
+        };
+
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("output_dir"), "unexpected error: {err}");
+    }
+}

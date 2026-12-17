@@ -1,8 +1,7 @@
-mod config;
+use clipaz::config::Config;
 
 fn main() {
-    let cfg = config::Config::default();
+    let cfg = Config::default();
     println!("{:#?}", cfg);
     println!("validate: {:?}", cfg.validate());
 }
-
