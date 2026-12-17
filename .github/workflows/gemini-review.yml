@@ -1,0 +1,80 @@
+name: Gemini PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: gemini-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  review:
+    name: Thermo-Nuclear Review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check GEMINI_API_KEY secret
+        id: check_key
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "$GEMINI_API_KEY" ]; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping Gemini PR Review because GEMINI_API_KEY secret is not configured. Add a free Google AI Studio key under Settings -> Secrets and variables -> Actions."
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Gemini CLI review
+        id: gemini_review
+        if: steps.check_key.outputs.has_key == 'true'
+        uses: google-github-actions/run-gemini-cli@v0
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_CLI_TRUST_WORKSPACE: 'true'
+          BASE_REF: ${{ github.base_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        with:
+          prompt: |
+            Read `.gemini/thermo-nuclear-review.md` and perform the Thermo-Nuclear Review on this pull request.
+
+            PR Title: ${{ github.event.pull_request.title }}
+            Base Branch: origin/${{ github.base_ref }}
+
+            Inspect `git log origin/${{ github.base_ref }}..HEAD --oneline` and `git diff origin/${{ github.base_ref }}...HEAD`, read any modified or newly added files in full for context, and output ONLY the final markdown review report following the Required Output Format in `.gemini/thermo-nuclear-review.md`.
+          settings: |
+            {
+              "tools": {
+                "core": [
+                  "read_file",
+                  "list_directory",
+                  "glob",
+                  "grep_search",
+                  "run_shell_command(git diff)",
+                  "run_shell_command(git log)",
+                  "run_shell_command(git show)",
+                  "run_shell_command(git status)"
+                ]
+              }
+            }
+
+      - name: Post review comment to PR
+        if: steps.check_key.outputs.has_key == 'true' && steps.gemini_review.outputs.summary != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEW_BODY: ${{ steps.gemini_review.outputs.summary }}
+        run: |
+          gh pr comment "$PR_NUMBER" --body "$REVIEW_BODY"
