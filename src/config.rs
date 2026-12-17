@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::error::ClipazError;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub buffer_duration: Duration,
@@ -23,21 +25,35 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn validate(&self) -> Result<(), String> {
+    /// Validates that all configuration fields are positive and non-empty.
+    ///
+    /// # Errors
+    /// Returns [`ClipazError::InvalidConfig`] if any field is zero or `output_dir` is empty.
+    pub fn validate(&self) -> Result<(), ClipazError> {
         if self.buffer_duration.is_zero() {
-            return Err("buffer_duration must be greater than 0".to_string());
+            return Err(ClipazError::InvalidConfig(
+                "buffer_duration must be greater than 0".to_string(),
+            ));
         }
         if self.max_buffer_bytes == 0 {
-            return Err("max_buffer_bytes must be greater than 0".to_string());
+            return Err(ClipazError::InvalidConfig(
+                "max_buffer_bytes must be greater than 0".to_string(),
+            ));
         }
         if self.fps == 0 {
-            return Err("fps must be greater than 0".to_string());
+            return Err(ClipazError::InvalidConfig(
+                "fps must be greater than 0".to_string(),
+            ));
         }
         if self.bitrate_kbps == 0 {
-            return Err("bitrate_kbps must be greater than 0".to_string());
+            return Err(ClipazError::InvalidConfig(
+                "bitrate_kbps must be greater than 0".to_string(),
+            ));
         }
         if self.output_dir.as_os_str().is_empty() {
-            return Err("output_dir cannot be empty".to_string());
+            return Err(ClipazError::InvalidConfig(
+                "output_dir cannot be empty".to_string(),
+            ));
         }
 
         Ok(())
@@ -61,6 +77,20 @@ mod tests {
     }
 
     #[test]
+    fn config_validate_returns_invalid_config_variant() {
+        let cfg = Config {
+            fps: 0,
+            ..Config::default()
+        };
+
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            matches!(err, ClipazError::InvalidConfig(ref msg) if !msg.is_empty()),
+            "expected ClipazError::InvalidConfig with non-empty message, got {err:?}"
+        );
+    }
+
+    #[test]
     fn rejects_zero_buffer_duration() {
         let cfg = Config {
             buffer_duration: Duration::ZERO,
@@ -68,7 +98,10 @@ mod tests {
         };
 
         let err = cfg.validate().unwrap_err();
-        assert!(err.contains("buffer_duration"), "unexpected error: {err}");
+        assert!(
+            matches!(err, ClipazError::InvalidConfig(ref msg) if msg.contains("buffer_duration")),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]
@@ -79,7 +112,10 @@ mod tests {
         };
 
         let err = cfg.validate().unwrap_err();
-        assert!(err.contains("max_buffer_bytes"), "unexpected error: {err}");
+        assert!(
+            matches!(err, ClipazError::InvalidConfig(ref msg) if msg.contains("max_buffer_bytes")),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]
@@ -90,7 +126,10 @@ mod tests {
         };
 
         let err = cfg.validate().unwrap_err();
-        assert!(err.contains("fps"), "unexpected error: {err}");
+        assert!(
+            matches!(err, ClipazError::InvalidConfig(ref msg) if msg.contains("fps")),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]
@@ -101,7 +140,10 @@ mod tests {
         };
 
         let err = cfg.validate().unwrap_err();
-        assert!(err.contains("bitrate_kbps"), "unexpected error: {err}");
+        assert!(
+            matches!(err, ClipazError::InvalidConfig(ref msg) if msg.contains("bitrate_kbps")),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]
@@ -112,6 +154,9 @@ mod tests {
         };
 
         let err = cfg.validate().unwrap_err();
-        assert!(err.contains("output_dir"), "unexpected error: {err}");
+        assert!(
+            matches!(err, ClipazError::InvalidConfig(ref msg) if msg.contains("output_dir")),
+            "unexpected error: {err:?}"
+        );
     }
 }
