@@ -1,11 +1,8 @@
 use std::ffi::OsStr;
 use std::fmt;
-use std::io::{self, Read};
-use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::process::{Command, Stdio};
 
-use crate::capture::{CaptureBackend, StopHandle};
+use crate::capture::{CaptureBackend, ChildStream, StopHandle};
 use crate::config::Config;
 use crate::error::ClipazError;
 
@@ -45,15 +42,13 @@ pub fn build_pipeline_args(config: &Config) -> Vec<String> {
 ///
 /// Always kills and reaps the underlying child process in [`Drop`].
 pub struct TestPatternCapture {
-    child: Arc<Mutex<Option<Child>>>,
-    stdout: Option<ChildStdout>,
-    stopped: Arc<AtomicBool>,
+    stream: ChildStream,
 }
 
 impl fmt::Debug for TestPatternCapture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TestPatternCapture")
-            .field("stopped", &self.stopped.load(Ordering::Acquire))
+            .field("stopped", &self.stream.is_stopped())
             .finish_non_exhaustive()
     }
 }
@@ -83,128 +78,27 @@ impl TestPatternCapture {
     }
 
     pub(crate) fn spawn(program: &OsStr, args: &[String]) -> Result<Self, ClipazError> {
-        let mut child = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|err| {
-                ClipazError::CaptureStart(format!(
-                    "failed to spawn '{}': {err}",
-                    program.to_string_lossy()
-                ))
-            })?;
-
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ClipazError::CaptureStart(
-                "capture process stdout pipe unavailable".to_string(),
-            ));
-        };
-
-        Ok(Self {
-            child: Arc::new(Mutex::new(Some(child))),
-            stdout: Some(stdout),
-            stopped: Arc::new(AtomicBool::new(false)),
-        })
-    }
-}
-
-struct ChildReapGuard(Option<Child>);
-
-impl ChildReapGuard {
-    fn new(child: Child) -> Self {
-        Self(Some(child))
-    }
-
-    fn wait(mut self) -> Result<std::process::ExitStatus, io::Error> {
-        let Some(child) = self.0.as_mut() else {
-            return Err(io::Error::other("child process already reaped"));
-        };
-        let status = child.wait()?;
-        // Disarm Drop only after the child has been successfully reaped.
-        self.0 = None;
-        Ok(status)
-    }
-}
-
-impl Drop for ChildReapGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn kill_and_reap(child_slot: &Mutex<Option<Child>>) {
-    let mut guard = child_slot.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(mut child) = guard.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+            .stderr(Stdio::null());
+        let stream = ChildStream::spawn_command(&mut cmd)?;
+        Ok(Self { stream })
     }
 }
 
 impl CaptureBackend for TestPatternCapture {
     fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, ClipazError> {
-        if self.stopped.load(Ordering::Acquire) || buf.is_empty() {
-            return Ok(0);
-        }
-
-        let Some(stdout) = self.stdout.as_mut() else {
-            return Ok(0);
-        };
-
-        loop {
-            match stdout.read(buf) {
-                Ok(0) => {
-                    self.stdout = None;
-                    if self.stopped.load(Ordering::Acquire) {
-                        return Ok(0);
-                    }
-                    let child = {
-                        let mut guard = self.child.lock().unwrap_or_else(PoisonError::into_inner);
-                        guard.take()
-                    };
-                    if let Some(child) = child {
-                        let status = ChildReapGuard::new(child).wait()?;
-                        if !status.success() && !self.stopped.load(Ordering::Acquire) {
-                            return Err(ClipazError::CaptureStopped);
-                        }
-                    }
-                    return Ok(0);
-                }
-                Ok(n) => return Ok(n),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                    if self.stopped.load(Ordering::Acquire) {
-                        return Ok(0);
-                    }
-                }
-                Err(err) => {
-                    if self.stopped.load(Ordering::Acquire) {
-                        return Ok(0);
-                    }
-                    return Err(ClipazError::Io(err));
-                }
-            }
-        }
+        self.stream.read_chunk(buf)
     }
 
     fn stop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        kill_and_reap(&self.child);
-        self.stdout = None;
+        self.stream.stop();
     }
 
     fn stop_handle(&self) -> Option<StopHandle> {
-        let child = Arc::clone(&self.child);
-        let stopped = Arc::clone(&self.stopped);
-        Some(Arc::new(move || {
-            stopped.store(true, Ordering::Release);
-            kill_and_reap(&child);
-        }))
+        Some(self.stream.stop_handle())
     }
 }
 
