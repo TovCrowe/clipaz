@@ -41,7 +41,7 @@ Flag only when clearly warranted by the diff (repo architecture rules always ove
 
 ## Axis 2: Spec, Edge Cases & Correctness
 
-If `SDD.md` is present locally, compare the diff against the active slice's **Specification** and **Acceptance Test Cases**. Otherwise (e.g. in CI, where `SDD.md` is gitignored), verify against the PR title/description, commit messages, and each module's public contract.
+If the active versioned SDD (`docs/SDD-v*.md`) is present, compare the diff against the active slice's **Specification** and **Acceptance Test Cases**. Otherwise, verify against the PR title/description, commit messages, and each module's public contract.
 
 Check specifically for:
 1. **Missing or partial requirements / tests:** Would mutating a loop (`while` -> `if`), flipping a boundary (`>` -> `>=`), or removing an error path still let all tests pass?
