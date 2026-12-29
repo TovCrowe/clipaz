@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::error::ClipazError;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub buffer_duration: Duration,
     pub max_buffer_bytes: usize,
