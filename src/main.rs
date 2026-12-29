@@ -1,12 +1,263 @@
 use std::ffi::OsString;
+#[cfg(target_os = "linux")]
+use std::io::IsTerminal;
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
+#[cfg(any(test, target_os = "linux"))]
+use std::sync::mpsc;
+#[cfg(target_os = "linux")]
+use std::thread;
 
 use clipaz::app::App;
+#[cfg(target_os = "linux")]
+use clipaz::capture::linux::LinuxCapture;
 use clipaz::capture::test_pattern::TestPatternCapture;
 use clipaz::cli::{CliOptions, parse_args, usage};
 use clipaz::error::ClipazError;
 use clipaz::saver::{ClipSaver, FfmpegSaver};
+
+#[derive(Debug)]
+enum ControlEvent {
+    Save,
+    Status,
+    Unknown(String),
+    Quit,
+    InputError(io::Error),
+}
+
+enum LoopAction {
+    Continue,
+    Stop { ok: bool },
+}
+
+fn parse_interactive_line(line: &str) -> ControlEvent {
+    let cmd = line.trim();
+    if cmd.eq_ignore_ascii_case("s") || cmd.eq_ignore_ascii_case("save") {
+        ControlEvent::Save
+    } else if cmd.eq_ignore_ascii_case("q") || cmd.eq_ignore_ascii_case("quit") {
+        ControlEvent::Quit
+    } else if cmd.is_empty() {
+        ControlEvent::Status
+    } else {
+        ControlEvent::Unknown(cmd.to_string())
+    }
+}
+
+fn handle_control_event<W: Write, E: Write, S: ClipSaver>(
+    app: &App<S>,
+    event: ControlEvent,
+    out: &mut W,
+    err: &mut E,
+) -> LoopAction {
+    match event {
+        ControlEvent::Quit => return LoopAction::Stop { ok: true },
+        ControlEvent::InputError(io_err) => {
+            let _ = writeln!(err, "Input error: {io_err}");
+            return LoopAction::Stop { ok: false };
+        }
+        ControlEvent::Save | ControlEvent::Status | ControlEvent::Unknown(_)
+            if app.last_error().is_some() =>
+        {
+            return LoopAction::Stop { ok: true };
+        }
+        ControlEvent::Save => match app.save_clip() {
+            Ok(meta) => {
+                let _ = writeln!(
+                    out,
+                    "Saved clip: {} ({} bytes)",
+                    meta.path.display(),
+                    meta.bytes_written
+                );
+            }
+            Err(ClipazError::EmptyBuffer) => {
+                let _ = writeln!(err, "Buffer is empty; wait a moment before saving.");
+            }
+            Err(save_err) => {
+                let _ = writeln!(err, "Save failed: {save_err}");
+            }
+        },
+        ControlEvent::Status => {
+            let stats = app.stats();
+            let _ = writeln!(
+                out,
+                "Buffered: {} bytes ({} chunks)",
+                stats.total_bytes, stats.chunk_count
+            );
+        }
+        ControlEvent::Unknown(cmd) => {
+            let _ = writeln!(
+                out,
+                "Unknown command '{cmd}'. Type 's' to save or 'q' to quit."
+            );
+        }
+    }
+
+    if app.last_error().is_some() {
+        return LoopAction::Stop { ok: true };
+    }
+
+    LoopAction::Continue
+}
+
+fn finalize_app<E: Write, S>(app: &mut App<S>, loop_ok: bool, err: &mut E) -> bool {
+    app.shutdown();
+    if !loop_ok {
+        return false;
+    }
+    if let Some(capture_err) = app.last_error() {
+        let _ = writeln!(err, "Capture error: {capture_err}");
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn map_signal(sig: i32) -> Option<ControlEvent> {
+    match sig {
+        signal_hook::consts::SIGUSR1 => Some(ControlEvent::Save),
+        signal_hook::consts::SIGINT | signal_hook::consts::SIGTERM => Some(ControlEvent::Quit),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SignalWatcher {
+    handle: signal_hook::iterator::Handle,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl SignalWatcher {
+    fn spawn(signals: &[i32], tx: mpsc::Sender<ControlEvent>) -> Result<Self, ClipazError> {
+        let mut signal_iter = signal_hook::iterator::Signals::new(signals)?;
+        let handle = signal_iter.handle();
+        let thread = thread::Builder::new()
+            .name("clipaz-signals".to_string())
+            .spawn(move || {
+                for sig in signal_iter.forever() {
+                    if let Some(event) = map_signal(sig) {
+                        let is_quit = matches!(event, ControlEvent::Quit);
+                        if tx.send(event).is_err() || is_quit {
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            handle,
+            thread: Some(thread),
+        })
+    }
+
+    fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        self.handle.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SignalWatcher {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdinMode {
+    /// Foreground TTY: read interactive commands and quit on EOF (`Ctrl+D`).
+    Interactive,
+    /// Background TTY (`clipaz &`): skip reading stdin to avoid `SIGTTIN` job suspension.
+    Background,
+    /// Piped or redirected stdin (e.g. `</dev/null`, systemd, shortcut): read piped
+    /// commands, but keep running on EOF so `SIGUSR1` / `SIGTERM` remain active.
+    Headless,
+}
+
+#[cfg(target_os = "linux")]
+fn stdin_mode_from(is_terminal: bool, is_foreground_pgrp: bool) -> StdinMode {
+    if !is_terminal {
+        StdinMode::Headless
+    } else if is_foreground_pgrp {
+        StdinMode::Interactive
+    } else {
+        StdinMode::Background
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_stdin_mode() -> StdinMode {
+    let is_terminal = io::stdin().is_terminal();
+    let is_foreground = if is_terminal {
+        // SAFETY: `tcgetpgrp` and `getpgrp` are simple POSIX queries with no pointer args.
+        let fg_pgrp = unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) };
+        let own_pgrp = unsafe { libc::getpgrp() };
+        fg_pgrp >= 0 && fg_pgrp == own_pgrp
+    } else {
+        false
+    };
+    stdin_mode_from(is_terminal, is_foreground)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_stdin_reader(
+    tx: mpsc::Sender<ControlEvent>,
+    quit_on_eof: bool,
+) -> Result<(), ClipazError> {
+    thread::Builder::new()
+        .name("clipaz-stdin".to_string())
+        .spawn(move || {
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        if quit_on_eof {
+                            let _ = tx.send(ControlEvent::Quit);
+                        }
+                        break;
+                    }
+                    Ok(_) => {
+                        let event = parse_interactive_line(&line);
+                        let is_quit = matches!(event, ControlEvent::Quit);
+                        if tx.send(event).is_err() || is_quit {
+                            break;
+                        }
+                    }
+                    Err(io_err) => {
+                        let _ = tx.send(ControlEvent::InputError(io_err));
+                        break;
+                    }
+                }
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn run_control_loop<W: Write, E: Write, S: ClipSaver>(
+    app: &mut App<S>,
+    rx: &mpsc::Receiver<ControlEvent>,
+    out: &mut W,
+    err: &mut E,
+) -> bool {
+    let mut loop_ok = true;
+    while let Ok(event) = rx.recv() {
+        if let LoopAction::Stop { ok } = handle_control_event(app, event, out, err) {
+            loop_ok = ok;
+            break;
+        }
+    }
+    finalize_app(app, loop_ok, err)
+}
 
 fn parse_os_args(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, ClipazError> {
     let utf8_args: Vec<String> = args
@@ -23,6 +274,7 @@ fn parse_os_args(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions,
     parse_args(utf8_args)
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 fn run_interactive_loop<R: BufRead, W: Write, E: Write, S: ClipSaver>(
     app: &mut App<S>,
     mut reader: R,
@@ -30,69 +282,44 @@ fn run_interactive_loop<R: BufRead, W: Write, E: Write, S: ClipSaver>(
     err: &mut E,
 ) -> bool {
     let mut line = String::new();
+    let mut loop_ok = true;
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        let event = match reader.read_line(&mut line) {
             Ok(0) => break,
-            Ok(_) => {
-                if app.last_error().is_some() {
-                    break;
-                }
-
-                let cmd = line.trim();
-                if cmd.eq_ignore_ascii_case("s") || cmd.eq_ignore_ascii_case("save") {
-                    match app.save_clip() {
-                        Ok(meta) => {
-                            let _ = writeln!(
-                                out,
-                                "Saved clip: {} ({} bytes)",
-                                meta.path.display(),
-                                meta.bytes_written
-                            );
-                        }
-                        Err(ClipazError::EmptyBuffer) => {
-                            let _ = writeln!(err, "Buffer is empty; wait a moment before saving.");
-                        }
-                        Err(save_err) => {
-                            let _ = writeln!(err, "Save failed: {save_err}");
-                        }
-                    }
-                } else if cmd.eq_ignore_ascii_case("q") || cmd.eq_ignore_ascii_case("quit") {
-                    break;
-                } else if cmd.is_empty() {
-                    let stats = app.stats();
-                    let _ = writeln!(
-                        out,
-                        "Buffered: {} bytes ({} chunks)",
-                        stats.total_bytes, stats.chunk_count
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "Unknown command '{cmd}'. Type 's' to save or 'q' to quit."
-                    );
-                }
-
-                if app.last_error().is_some() {
-                    break;
-                }
-            }
-            Err(io_err) => {
-                let _ = writeln!(err, "Input error: {io_err}");
-                app.shutdown();
-                return false;
-            }
+            Ok(_) => parse_interactive_line(&line),
+            Err(io_err) => ControlEvent::InputError(io_err),
+        };
+        if let LoopAction::Stop { ok } = handle_control_event(app, event, out, err) {
+            loop_ok = ok;
+            break;
         }
     }
 
-    app.shutdown();
+    finalize_app(app, loop_ok, err)
+}
 
-    if let Some(capture_err) = app.last_error() {
-        let _ = writeln!(err, "Capture error: {capture_err}");
-        return false;
+fn start_app(options: CliOptions) -> Result<(App<FfmpegSaver>, &'static str), ClipazError> {
+    if options.test_pattern {
+        let backend = TestPatternCapture::start(&options.config)?;
+        let app = App::start(options.config, backend, FfmpegSaver::new())?;
+        return Ok((app, "test-pattern"));
     }
 
-    true
+    #[cfg(target_os = "linux")]
+    {
+        let backend = LinuxCapture::start(&options.config)?;
+        let app = App::start(options.config, backend, FfmpegSaver::new())?;
+        Ok((app, "linux-wayland"))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(ClipazError::CaptureStart(
+            "live desktop capture is currently only supported on Linux; run with --test-pattern"
+                .to_string(),
+        ))
+    }
 }
 
 fn main() -> ExitCode {
@@ -104,48 +331,67 @@ fn main() -> ExitCode {
         }
     };
 
-    if !options.test_pattern {
-        eprintln!(
-            "Error: live desktop capture is not yet implemented; run with --test-pattern\n\n{}",
-            usage()
-        );
-        return ExitCode::FAILURE;
-    }
-
-    let backend = match TestPatternCapture::start(&options.config) {
-        Ok(backend) => backend,
+    let banner_cfg = options.config.clone();
+    let (mut app, mode) = match start_app(options) {
+        Ok(started) => started,
         Err(err) => {
             eprintln!("Error: {err}");
             return ExitCode::FAILURE;
         }
     };
 
-    let cfg = options.config;
-    let startup_banner = format!(
-        "clipaz recording (test-pattern): {}s buffer, {} MiB cap, {} fps, {} kbps -> {}",
-        cfg.buffer_duration.as_secs(),
-        cfg.max_buffer_bytes / (1024 * 1024),
-        cfg.fps,
-        cfg.bitrate_kbps,
-        cfg.output_dir.display()
+    println!(
+        "clipaz recording ({mode}): {}s buffer, {} MiB cap, {} fps, {} kbps -> {}",
+        banner_cfg.buffer_duration.as_secs(),
+        banner_cfg.max_buffer_bytes / (1024 * 1024),
+        banner_cfg.fps,
+        banner_cfg.bitrate_kbps,
+        banner_cfg.output_dir.display()
     );
 
-    let mut app = match App::start(cfg, backend, FfmpegSaver::new()) {
-        Ok(app) => app,
-        Err(err) => {
-            eprintln!("Error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    println!("{startup_banner}");
-    // Note: Ctrl+C relies on terminal process-group SIGINT until Slice 6 wires `signal-hook`.
-    println!("Controls: [s] save clip, [Enter] status, [q] or Ctrl+C quit");
-
-    let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
-    let ok = run_interactive_loop(&mut app, stdin.lock(), &mut stdout, &mut stderr);
+
+    #[cfg(target_os = "linux")]
+    let ok = {
+        use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1};
+
+        // Registered after `start_app` so `Ctrl+C` still aborts a blocking KDE
+        // ScreenCast portal dialog cleanly before capture begins.
+        let (tx, rx) = mpsc::channel();
+        let watcher = match SignalWatcher::spawn(&[SIGUSR1, SIGINT, SIGTERM], tx.clone()) {
+            Ok(watcher) => watcher,
+            Err(err) => {
+                eprintln!("Error: failed to register signal handlers: {err}");
+                app.shutdown();
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let stdin_mode = detect_stdin_mode();
+        if stdin_mode != StdinMode::Background
+            && let Err(err) = spawn_stdin_reader(tx, stdin_mode == StdinMode::Interactive)
+        {
+            eprintln!("Error: failed to start input reader: {err}");
+            watcher.stop();
+            app.shutdown();
+            return ExitCode::FAILURE;
+        }
+
+        println!(
+            "Controls: [s] save clip, [Enter] status, [q] or Ctrl+C quit, SIGUSR1 (pkill -USR1 clipaz) save"
+        );
+        let ok = run_control_loop(&mut app, &rx, &mut stdout, &mut stderr);
+        watcher.stop();
+        ok
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let ok = {
+        println!("Controls: [s] save clip, [Enter] status, [q] or Ctrl+C quit");
+        let stdin = io::stdin();
+        run_interactive_loop(&mut app, stdin.lock(), &mut stdout, &mut stderr)
+    };
 
     if ok {
         println!("clipaz stopped.");
@@ -509,5 +755,187 @@ mod tests {
             matches!(err, ClipazError::InvalidConfig(ref msg) if msg.contains("UTF-8")),
             "expected InvalidConfig mentioning UTF-8, got {err:?}"
         );
+    }
+
+    #[test]
+    fn control_loop_handles_save_and_quit_events() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (backend, done_rx) = NotifyingBackend::new(
+            [FakeCaptureEvent::Chunk(b"mpegts-frame".to_vec())],
+            Arc::clone(&stopped),
+        );
+        let saver = Arc::new(StubSaver::new());
+        let mut app =
+            App::start(Config::default(), backend, SharedSaver(Arc::clone(&saver))).unwrap();
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader should ingest scripted chunk");
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(super::ControlEvent::Save).unwrap();
+        tx.send(super::ControlEvent::Quit).unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let ok = super::run_control_loop(&mut app, &rx, &mut out, &mut err);
+
+        assert!(ok, "expected clean exit from control loop");
+        assert_eq!(saver.saved_count(), 1);
+        assert!(String::from_utf8(out).unwrap().contains("clip_test.mp4"));
+        assert!(err.is_empty());
+        assert!(stopped.load(Ordering::Acquire));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn map_signal_translates_sigusr1_to_save_and_sigint_sigterm_to_quit() {
+        assert!(matches!(
+            super::map_signal(signal_hook::consts::SIGUSR1),
+            Some(super::ControlEvent::Save)
+        ));
+        assert!(matches!(
+            super::map_signal(signal_hook::consts::SIGINT),
+            Some(super::ControlEvent::Quit)
+        ));
+        assert!(matches!(
+            super::map_signal(signal_hook::consts::SIGTERM),
+            Some(super::ControlEvent::Quit)
+        ));
+        assert!(super::map_signal(signal_hook::consts::SIGCHLD).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stdin_mode_distinguishes_foreground_background_and_headless() {
+        assert_eq!(
+            super::stdin_mode_from(true, true),
+            super::StdinMode::Interactive
+        );
+        assert_eq!(
+            super::stdin_mode_from(true, false),
+            super::StdinMode::Background
+        );
+        assert_eq!(
+            super::stdin_mode_from(false, false),
+            super::StdinMode::Headless
+        );
+        assert_eq!(
+            super::stdin_mode_from(false, true),
+            super::StdinMode::Headless
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sigusr1_triggers_save_clip_without_blocking() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct GateSaver {
+            save_calls: AtomicUsize,
+            first_entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            first_release_rx: Mutex<mpsc::Receiver<()>>,
+            second_done_tx: Mutex<Option<mpsc::Sender<()>>>,
+        }
+
+        impl ClipSaver for GateSaver {
+            fn save(
+                &self,
+                mpegts_bytes: &[u8],
+                output_dir: &Path,
+            ) -> Result<ClipMetadata, ClipazError> {
+                let call = self.save_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                if call == 1 {
+                    if let Some(tx) = self.first_entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = self.first_release_rx.lock().unwrap().recv();
+                } else if call == 2
+                    && let Some(tx) = self.second_done_tx.lock().unwrap().take()
+                {
+                    let _ = tx.send(());
+                }
+                Ok(ClipMetadata {
+                    path: output_dir.join(format!("clip_{call}.mp4")),
+                    bytes_written: mpegts_bytes.len() as u64,
+                })
+            }
+        }
+
+        struct ArcGateSaver(Arc<GateSaver>);
+
+        impl ClipSaver for ArcGateSaver {
+            fn save(
+                &self,
+                mpegts_bytes: &[u8],
+                output_dir: &Path,
+            ) -> Result<ClipMetadata, ClipazError> {
+                self.0.save(mpegts_bytes, output_dir)
+            }
+        }
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (backend, done_rx) = NotifyingBackend::new(
+            [FakeCaptureEvent::Chunk(b"live-mpegts-chunk".to_vec())],
+            Arc::clone(&stopped),
+        );
+        let (first_entered_tx, first_entered_rx) = mpsc::channel();
+        let (first_release_tx, first_release_rx) = mpsc::channel();
+        let (second_done_tx, second_done_rx) = mpsc::channel();
+        let saver = Arc::new(GateSaver {
+            save_calls: AtomicUsize::new(0),
+            first_entered_tx: Mutex::new(Some(first_entered_tx)),
+            first_release_rx: Mutex::new(first_release_rx),
+            second_done_tx: Mutex::new(Some(second_done_tx)),
+        });
+        let mut app =
+            App::start(Config::default(), backend, ArcGateSaver(Arc::clone(&saver))).unwrap();
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader should ingest chunk");
+
+        let (tx, rx) = mpsc::channel();
+        let watcher = super::SignalWatcher::spawn(&[signal_hook::consts::SIGUSR1], tx.clone())
+            .expect("signal watcher should register SIGUSR1");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let ok = std::thread::scope(|scope| {
+            let release_tx = first_release_tx;
+            let app_ref = &mut app;
+            let out_ref = &mut out;
+            let err_ref = &mut err;
+            let loop_handle =
+                scope.spawn(move || super::run_control_loop(app_ref, &rx, out_ref, err_ref));
+
+            // First SIGUSR1 must enter save_clip() via the live SignalWatcher -> rx -> control loop path.
+            // SAFETY: `SIGUSR1` is registered with `signal_hook` above.
+            assert_eq!(unsafe { libc::raise(signal_hook::consts::SIGUSR1) }, 0);
+            first_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("first SIGUSR1 should trigger save_clip()");
+
+            // While save_clip() is blocked, a second SIGUSR1 must not block the signal handler
+            // and must be queued for execution once the first save completes.
+            // SAFETY: `SIGUSR1` is still registered with `signal_hook`.
+            assert_eq!(unsafe { libc::raise(signal_hook::consts::SIGUSR1) }, 0);
+            release_tx.send(()).unwrap();
+            second_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("second SIGUSR1 should trigger follow-up save_clip()");
+
+            tx.send(super::ControlEvent::Quit).unwrap();
+            loop_handle.join().unwrap()
+        });
+
+        watcher.stop();
+
+        assert!(ok, "control loop should exit cleanly after SIGUSR1 saves");
+        assert_eq!(saver.save_calls.load(Ordering::Acquire), 2);
+        let stdout_text = String::from_utf8(out).unwrap();
+        assert!(stdout_text.contains("clip_1.mp4") && stdout_text.contains("clip_2.mp4"));
+        assert!(err.is_empty());
+        assert!(stopped.load(Ordering::Acquire));
     }
 }
