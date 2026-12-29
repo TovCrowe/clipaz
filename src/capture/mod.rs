@@ -1,4 +1,5 @@
 pub mod fake;
+pub mod test_pattern;
 
 use std::sync::Arc;
 
