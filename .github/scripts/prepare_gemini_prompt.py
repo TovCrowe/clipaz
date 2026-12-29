@@ -2,9 +2,12 @@
 """Prepare a size-bounded, prompt-injection-hardened Gemini PR review prompt.
 
 Reads the review rubric and active SDD strictly from ``origin/<BASE_REF>`` so
-PR-modified copies cannot inject instructions into the trusted prompt header.
-All PR-authored content (title, description, commit messages, file stat, and
-unified diff) is fenced and enclosed inside a per-run random nonce delimiter.
+PR edits to docs or the rubric cannot inject instructions into the trusted
+prompt header (note: on GitHub ``pull_request`` triggers, the workflow and this
+script execute from the PR branch for same-repo PRs, while fork PRs receive no
+secrets). All PR-authored content (title, description, commit messages, file
+stat, truncation file lists, and unified diff) is fenced and enclosed inside a
+per-run random nonce delimiter.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ MAX_TITLE_BYTES = 512
 MAX_BODY_BYTES = 4_000
 MAX_META_BYTES = 4_000
 MAX_RUBRIC_BYTES = 12_000
-MAX_SDD_BYTES = 36_000
+MAX_SDD_BYTES = 45_000
 MAX_DIFF_BYTES = 95_000
 # Keep well below Linux MAX_ARG_STRLEN (128 KiB) because
 # run-gemini-cli passes prompt via `--prompt "${PROMPT}"`.
@@ -399,7 +402,18 @@ def build_prompt(
     trunc = truncate_diff_by_boundary(raw_diff, diff_budget)
 
     truncation_instruction = ""
+    untrusted_truncation_details = ""
     if trunc.truncated:
+        truncation_instruction = (
+            "## MANDATORY TRUNCATION NOTICE\n"
+            f"The unified diff was truncated on file/hunk boundaries at {trunc.included_bytes} of "
+            f"{trunc.total_bytes} bytes to stay within CI prompt size limits "
+            f"({len(trunc.truncated_files)} partially included file(s), "
+            f"{len(trunc.omitted_files)} omitted file(s); see the untrusted truncation summary below).\n"
+            "You MUST explicitly note this truncation and the affected files in your review, "
+            "and you MUST set `**Verdict:** REQUEST CHANGES` (do NOT APPROVE when parts of the "
+            "diff were not reviewed).\n\n"
+        )
         details: list[str] = []
         if trunc.truncated_files:
             details.append("Partially included files: " + ", ".join(trunc.truncated_files))
@@ -409,26 +423,23 @@ def build_prompt(
             suffix = f" (+{extra} more)" if extra > 0 else ""
             details.append("Omitted files: " + ", ".join(shown) + suffix)
         detail_text = (
-            " | ".join(details) if details else "Some trailing hunks were omitted."
+            "\n".join(details) if details else "Some trailing hunks were omitted."
         )
         detail_text, detail_cut = utf8_truncate_bytes(
             detail_text, MAX_TRUNCATION_DETAIL_BYTES
         )
         if detail_cut:
             detail_text += "..."
-        truncation_instruction = (
-            "## MANDATORY TRUNCATION NOTICE\n"
-            f"The unified diff was truncated on file/hunk boundaries at {trunc.included_bytes} of "
-            f"{trunc.total_bytes} bytes to stay within CI prompt size limits ({detail_text}).\n"
-            "You MUST explicitly note this truncation and the affected files in your review, "
-            "and you MUST set `**Verdict:** REQUEST CHANGES` (do NOT APPROVE when parts of the "
-            "diff were not reviewed).\n\n"
+        untrusted_truncation_details = (
+            "### Truncated / Omitted Diff Files\n"
+            f"{fenced_block(detail_text, 'text')}\n\n"
         )
 
     return (
         trusted_intro
         + truncation_instruction
         + untrusted_prefix
+        + untrusted_truncation_details
         + fenced_block(trunc.diff, "diff")
         + "\n"
         + close_tag

@@ -55,6 +55,8 @@ Check specifically for:
 
 Keep the report crisp and high-signal. Cite `file:line` for every finding.
 
+**Verdict threshold:** Set `REQUEST CHANGES` only when there is at least one **Blocker** (Axis 1.1), **High** finding, concrete correctness/security bug, or missing test for a required contract/edge case (or when a CI truncation notice mandates it). Set `APPROVE` when only **Nit**s or non-blocking design observations remain (still list them clearly for follow-up).
+
 ```markdown
 ## Thermo-Nuclear Review
 

@@ -46,6 +46,10 @@ jobs:
             echo "has_key=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Note: on `pull_request` triggers, this workflow and script run from the
+      # PR branch for same-repo PRs (fork PRs skip above because secrets are
+      # withheld). Loading the rubric and SDD from `origin/$BASE_REF` prevents
+      # doc/rubric edits in a PR from entering the trusted prompt header.
       - name: Prepare review prompt
         id: prepare_prompt
         if: steps.check_key.outputs.has_key == 'true'
@@ -127,7 +131,7 @@ jobs:
 
           EXISTING_ID="$(
             gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
-              | jq -rs 'add // [] | [.[] | select(.user.login == "github-actions[bot]" and (.body // "" | contains("<!-- gemini-thermo-nuclear-review -->")))] | last | .id // empty'
+              | jq -rs --arg marker "$MARKER" 'add // [] | [.[] | select(.user.login == "github-actions[bot]" and (.body // "" | contains($marker)))] | last | .id // empty'
           )"
 
           if [ -n "$EXISTING_ID" ]; then
