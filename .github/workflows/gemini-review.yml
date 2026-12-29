@@ -42,11 +42,11 @@ jobs:
         if: steps.check_key.outputs.has_key == 'true'
         uses: google-github-actions/run-gemini-cli@v0
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_CLI_TRUST_WORKSPACE: 'true'
           BASE_REF: ${{ github.base_ref }}
           PR_TITLE: ${{ github.event.pull_request.title }}
         with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
           prompt: |
             Read `.gemini/thermo-nuclear-review.md` and perform the Thermo-Nuclear Review on this pull request.
 
