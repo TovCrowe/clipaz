@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::capture::CaptureBackend;
+use crate::capture::{CaptureBackend, StopHandle};
 use crate::error::ClipazError;
 
 /// A scripted event yielded by [`FakeCaptureBackend::read_chunk`].
@@ -83,6 +83,13 @@ impl CaptureBackend for FakeCaptureBackend {
         self.stopped.store(true, Ordering::Release);
         self.pending = None;
         self.events.clear();
+    }
+
+    fn stop_handle(&self) -> Option<StopHandle> {
+        let stopped = Arc::clone(&self.stopped);
+        Some(Arc::new(move || {
+            stopped.store(true, Ordering::Release);
+        }))
     }
 }
 
@@ -271,5 +278,23 @@ mod tests {
         assert_eq!(&buf[..n], b"dyn");
         drop(boxed);
         assert!(stopped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn fake_capture_stop_handle_marks_stopped_and_returns_eof() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut backend = FakeCaptureBackend::new(
+            [FakeCaptureEvent::Chunk(b"never-read".to_vec())],
+            Arc::clone(&stopped),
+        );
+
+        let handle = backend
+            .stop_handle()
+            .expect("FakeCaptureBackend should provide a stop_handle");
+        handle();
+
+        assert!(stopped.load(Ordering::Acquire));
+        let mut buf = [0u8; 16];
+        assert_eq!(backend.read_chunk(&mut buf).unwrap(), 0);
     }
 }
