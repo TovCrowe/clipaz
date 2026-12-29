@@ -2,3 +2,4 @@ pub mod buffer;
 pub mod capture;
 pub mod config;
 pub mod error;
+pub mod saver;
