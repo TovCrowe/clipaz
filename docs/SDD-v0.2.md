@@ -2,8 +2,8 @@
 
 > **Status:** Active specification for `clipaz` v0.2.0 (supersedes [docs/SDD-v0.1.md](./SDD-v0.1.md)).
 
-Single source of truth for **what** `clipaz` v0.2 must do: specifications, contracts, edge cases, and task checklist.
-All implementation and testing MUST follow the rules in [TDD.md](../TDD.md).
+Single source of truth for **what** `clipaz` v0.2 must do: specifications, contracts, edge cases, and the canonical v0.2 task checklist (superseding the legacy v0.1 `TASKS.md` tracker).
+All implementation and testing MUST follow the TDD & static-check rules inlined in Global Invariant #11 below (also mirrored in the local-only, gitignored `TDD.md` guide).
 
 ---
 
@@ -74,17 +74,20 @@ All v0.1 invariants remain binding, plus v0.2 additions:
 1. **Deterministic core:** `ClipBuffer` never calls `Instant::now()` internally; timestamps are supplied by callers via `Chunk.captured_at`.
 2. **Lock hygiene:** Saving MUST `lock -> snapshot bytes -> unlock -> dispatch/invoke ClipSaver`. Never hold the buffer mutex during disk, subprocess, or network/portal I/O.
 3. **No leaked child processes or threads:** Any backend owning a `std::process::Child` MUST kill and reap it in `Drop`. Background threads (reader, save worker, hotkey watcher, tray) MUST stop and join cleanly on shutdown/`Drop`.
-4. **Remuxable MPEG-TS stream:** Every capture pipeline (Linux GStreamer, test-pattern, Windows FFmpeg `ddagrab`) MUST configure frequent keyframes (every 1s = `fps`) and inline SPS/PPS headers so sliding-window bytes remux cleanly with `ffmpeg -c copy`.
+4. **Remuxable MPEG-TS stream:** Every capture pipeline (Linux GStreamer, test-pattern, Windows FFmpeg `ddagrab`) MUST configure frequent keyframes every 1s (`GOP = fps` frames) and inline SPS/PPS headers so sliding-window bytes remux cleanly with `ffmpeg -c copy`.
 5. **No panics in production code:** Zero `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, or `unimplemented!()` outside `#[cfg(test)]` / `tests/`. Fallible operations return `Result<_, ClipazError>`.
 6. **Non-blocking UI & signal paths:** Neither the `egui` frame loop nor global hotkey / signal / tray callbacks may block on `ffmpeg` remuxing or portal I/O.
 7. **No flashing console windows on Windows:** Every `std::process::Command` spawned on Windows (`ffmpeg.exe` capture, encoder probe, and `FfmpegSaver`) MUST set `CREATE_NO_WINDOW` (`0x08000000`).
 8. **Minimal, documented `unsafe`:** Any `unsafe` block (Linux `pre_exec`, Win32 FFI for `RegisterHotKey` / `EnumDisplayMonitors` / `AttachConsole`) MUST be minimal and carry a `// SAFETY:` comment justifying every precondition.
-9. **Mandatory post-task review:** After implementing each slice (once tests and static checks pass), run the [code-review skill](../.agents/skills/code-review/SKILL.md) and/or a local Gemini CLI audit against [.gemini/thermo-nuclear-review.md](../.gemini/thermo-nuclear-review.md), and resolve valid findings before committing.
-10. **Branch & PR per completed slice:** Implement each slice on a dedicated branch (e.g., `feat/slice-7-paths-config`). Once all tasks, tests, static checks, and code review pass, commit, push, and open a PR to `main`.
+9. **Mandatory post-task review:** After implementing each slice (once tests and static checks pass), run the local `code-review` skill and/or a local Gemini CLI audit against [.gemini/thermo-nuclear-review.md](../.gemini/thermo-nuclear-review.md), and resolve valid findings before committing.
+10. **Branch & PR per completed slice:** Implement each slice on a dedicated branch (e.g., `feat/slice-7-paths-config`). Once all tasks, tests, static checks, and code review pass, commit, push, and open a PR to `main`. Each new external crate listed in a slice must be justified in that slice's PR rather than treated as pre-approved by this spec.
+11. **TDD & static-check discipline:** Write failing tests before production code. Tier 1 unit/concurrency tests MUST use zero `thread::sleep` (inject `Instant`; synchronize threads via `Barrier` / channels / `Condvar`) and test external boundaries (`CaptureBackend`, `ClipSaver`, OS paths/binaries, portal retry, hotkey mapping, `UiModel`) through pure functions or simple fakes. Every slice MUST pass `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo fmt --check`.
 
 ---
 
 ## 3. v0.2 Specifications & Tasks
+
+> Global Invariants #9 (post-task review), #10 (dedicated branch & PR), and #11 (TDD & static checks) apply to every slice below and are not repeated in each slice's task list.
 
 ---
 
@@ -96,8 +99,6 @@ All v0.1 invariants remain binding, plus v0.2 additions:
 - [ ] **7.3** Implement `Hotkey` + `Modifiers` + `KeyCode` domain types in `src/config.rs` (parse/format `"Alt+F10"`, validation, XDG shortcut formatting)
 - [ ] **7.4** Implement `AppSettings` (`serde` TOML load/save with atomic temp-file write) and precedence merge (`CLI > config.toml > OS defaults`)
 - [ ] **7.5** Extend `src/cli.rs` with `--headless` and `--monitor <INDEX>` while returning sparse `CliOverrides` for precedence merging
-- [ ] **7.6** Run `code-review` / Gemini review and resolve findings
-- [ ] **7.7** Commit, push branch, and open a PR to `main`
 
 **Specification:**
 - **OS Default Output Directory (`src/paths.rs`):**
@@ -113,7 +114,7 @@ All v0.1 invariants remain binding, plus v0.2 additions:
   - `Modifiers { pub ctrl: bool, pub alt: bool, pub shift: bool, pub super_key: bool }`.
   - `KeyCode`: supports `F1..=F24`, `A..=Z`, `Digit0..=Digit9`, `Space`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `PrintScreen`, `Pause`.
   - `Hotkey { pub modifiers: Modifiers, pub key: KeyCode }` with `Default` = `Alt+F10`.
-  - `FromStr` / `Display`: canonical order `Ctrl+Alt+Shift+Super+<Key>` (case-insensitive parse; trims whitespace; rejects empty key, unknown tokens, duplicate modifiers).
+  - `FromStr` / `Display`: canonical order `Ctrl+Alt+Shift+Super+<Key>` (case-insensitive parse; trims whitespace; rejects empty key, modifier-only input, unknown tokens, duplicate modifiers).
   - `to_xdg_trigger(&self) -> String`: formats per XDG GlobalShortcuts specification (e.g. `ALT+F10`, `CTRL+SHIFT+s`, `LOGO+F9`).
 - **Persistent Settings (`AppSettings`):**
   - Fields:
@@ -145,14 +146,16 @@ All v0.1 invariants remain binding, plus v0.2 additions:
 - `resolve_output_dir_falls_back_to_clips_when_none_or_empty`
 - `resolve_ffmpeg_binary_prefers_sibling_binary_then_falls_back_to_path`
 - `hotkey_parses_and_formats_canonical_combinations`
-- `hotkey_rejects_empty_unknown_and_duplicate_tokens`
+- `hotkey_rejects_empty_key_and_modifier_only_input`
+- `hotkey_rejects_unknown_tokens`
+- `hotkey_rejects_duplicate_modifiers`
 - `hotkey_formats_xdg_global_shortcuts_trigger`
 - `load_settings_returns_defaults_when_file_missing`
 - `save_and_load_settings_round_trip_preserves_all_fields`
 - `load_settings_fills_missing_toml_fields_with_defaults`
 - `load_settings_rejects_corrupt_toml_and_invalid_values`
 - `save_settings_writes_atomically_and_leaves_no_temp_file`
-- `cli_overrides_take_precedence_over_config_toml_while_preserving_unspecified_fields`
+- `cli_overrides_take_precedence_over_config_toml_and_os_defaults_pairwise_for_each_flag`
 - `cli_parses_headless_and_monitor_flags_and_rejects_invalid_values`
 
 ---
@@ -161,20 +164,20 @@ All v0.1 invariants remain binding, plus v0.2 additions:
 
 **Tasks:**
 - [ ] **8.1** Add `notify-rust` dependency and implement `src/notify.rs` (`Notifier` trait, `DesktopNotifier`, `NoopNotifier`, formatting helper)
-- [ ] **8.2** Add non-blocking `SaveWorker` / `App::save_clip_async()` reporting `SaveOutcome` over an `mpsc` channel/callback without blocking caller or holding buffer lock
+- [ ] **8.2** Add non-blocking bounded `SaveWorker` / `App::request_save_clip()` reporting `SaveOutcome` via callback without blocking caller or holding buffer lock
 - [ ] **8.3** Wire `FfmpegSaver::with_resolved_binary()` using `paths::resolve_ffmpeg_binary()`
 - [ ] **8.4** Add Windows `CREATE_NO_WINDOW` (`0x08000000`) creation flag to `ProcessCommandRunner` (`src/saver.rs`) and `ChildStream` (`src/capture/mod.rs`) under `#[cfg(target_os = "windows")]`
-- [ ] **8.5** Run `code-review` / Gemini review and resolve findings
-- [ ] **8.6** Commit, push branch, and open a PR to `main`
 
 **Specification:**
 - **Async Save Worker (`src/app.rs`):**
   - `SaveOutcome`: `Result<ClipMetadata, ClipazError>`.
-  - `App::request_save_clip(&self, on_complete: impl FnOnce(SaveOutcome) + Send + 'static) -> Result<(), ClipazError>` (or bounded worker queue returning immediately):
-    1. Locks `ClipBuffer`, snapshots bytes, **releases lock immediately**.
-    2. If empty -> immediately invokes/returns `Err(ClipazError::EmptyBuffer)` without spawning or queueing work.
-    3. Sends `(bytes, output_dir, callback)` to a dedicated background `clipaz-saver` worker thread (single worker serializes `ffmpeg` disk remuxes cleanly without spawning unbounded concurrent `ffmpeg` processes).
-    4. `App::shutdown()` closes the save queue channel and joins the `clipaz-saver` worker thread cleanly after any in-flight save completes (no dropped/partial `.mp4` on clean quit).
+  - Bounded FIFO worker queue using `std::sync::mpsc::sync_channel` with explicit capacity (`pub const MAX_PENDING_SAVES: usize = 8`).
+  - `App::request_save_clip(&self, on_complete: impl FnOnce(SaveOutcome) + Send + 'static) -> Result<(), ClipazError>`:
+    1. **Shutdown check:** If `App::shutdown()` has already closed the save queue, immediately returns `Err(ClipazError::SaveFailed("save worker shut down".into()))` **without invoking `on_complete`**.
+    2. **Snapshot:** Locks `ClipBuffer`, snapshots bytes, **releases lock immediately**. If empty -> immediately returns `Err(ClipazError::EmptyBuffer)` **without invoking `on_complete`** or queueing work.
+    3. **Non-blocking enqueue:** Calls `try_send((bytes, output_dir, on_complete))` to the dedicated `clipaz-saver` worker thread (single worker serializes `ffmpeg` disk remuxes cleanly without spawning unbounded concurrent `ffmpeg` processes). If the bounded queue is full -> immediately returns `Err(ClipazError::SaveFailed("save queue full".into()))` **without blocking or invoking `on_complete`**.
+    4. **Completion & callback isolation:** On `Ok(())`, the background worker runs `ClipSaver::save` and invokes `on_complete(outcome)` inside `std::panic::catch_unwind(AssertUnwindSafe(...))` so a panicking callback cannot kill the saver worker thread or drop subsequent queued saves.
+    5. **Graceful shutdown:** `App::shutdown()` closes the save queue channel and joins the `clipaz-saver` worker thread cleanly after any in-flight/queued saves complete (no dropped/partial `.mp4` on clean quit; idempotent on repeated calls).
   - Existing synchronous `App::save_clip(&self)` stays intact for headless CLI and backward compatibility.
 - **Desktop Notifications (`src/notify.rs`):**
   - `Notifier: Send + Sync`:
@@ -191,7 +194,10 @@ All v0.1 invariants remain binding, plus v0.2 additions:
 **Acceptance Test Cases:**
 - `request_save_clip_returns_immediately_while_saver_blocks_in_background`
 - `request_save_clip_releases_buffer_lock_before_invoking_saver`
-- `request_save_clip_on_empty_buffer_reports_empty_buffer_without_invoking_saver`
+- `request_save_clip_on_empty_buffer_returns_err_without_invoking_callback_or_saver`
+- `request_save_clip_after_shutdown_returns_err_without_invoking_callback`
+- `request_save_clip_when_queue_full_returns_err_without_blocking_or_invoking_callback`
+- `request_save_clip_isolates_panicking_callback_and_continues_processing_subsequent_saves`
 - `request_save_clip_serializes_concurrent_saves_in_fifo_order`
 - `shutdown_drains_in_flight_async_save_and_joins_saver_thread`
 - `format_saved_notification_includes_filename_and_readable_size`
@@ -208,8 +214,6 @@ All v0.1 invariants remain binding, plus v0.2 additions:
 - [ ] **9.3** Implement `src/capture/windows.rs` (`WindowsEncoder`, pure encoder selector, pure `build_windows_pipeline_args`, `probe_windows_encoder`, `WindowsCapture` using `ChildStream`)
 - [ ] **9.4** Wire `WindowsCapture` in `src/main.rs` (`start_app`) under `#[cfg(target_os = "windows")]`
 - [ ] **9.5** Update `.github/workflows/rust.yml` to run an `ubuntu-latest` + `windows-latest` CI matrix (`cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`) and upload Windows `.exe` artifact
-- [ ] **9.6** Run `code-review` / Gemini review and resolve findings
-- [ ] **9.7** Commit, push branch, and open a PR to `main`
 
 **Specification:**
 - **Monitor Enumeration (`src/capture/windows_monitors.rs`):**
@@ -224,12 +228,12 @@ All v0.1 invariants remain binding, plus v0.2 additions:
     - Matches exact encoder tokens in `ffmpeg -hide_banner -encoders` output (avoids false positives on substrings).
   - Runtime probe `probe_windows_encoder(ffmpeg_bin: &OsStr) -> WindowsEncoder`: runs `ffmpeg -hide_banner -encoders` (with `CREATE_NO_WINDOW`), falls back to `WindowsEncoder::Libx264` on probe error.
 - **Windows `ddagrab` Pipeline (`build_windows_pipeline_args`):**
-  - Pure function `build_windows_pipeline_args(monitor_index: u32, encoder: WindowsEncoder, config: &Config) -> Vec<String>` (compiled and unit-tested on ALL platforms so Linux CI tests Windows pipeline generation too!).
+  - Pure, total (non-panicking) function `build_windows_pipeline_args(monitor_index: u32, encoder: WindowsEncoder, config: &Config) -> Vec<String>` (compiled and unit-tested on ALL platforms so Linux CI tests Windows pipeline generation too!). Callers validate `config.validate()?` before spawning; `build_windows_pipeline_args` formats any `u32` `monitor_index`, `fps`, and `bitrate_kbps` without panicking, and an out-of-range `monitor_index` fails cleanly in `WindowsCapture::start` / `ddagrab` with `ClipazError::CaptureStart`.
   - Captures monitor via DXGI Desktop Duplication:
     `-hide_banner -loglevel error -init_hw_device d3d11va=dxgi -filter_hw_device dxgi -f lavfi -i ddagrab=output_idx=<monitor_index>:framerate=<fps>:draw_mouse=1`
   - Pixel format conversion appropriate to the encoder (`hwdownload,format=bgra,format=nv12` / `yuv420p` for `h264_mf`/`libx264`; direct D3D11 / NV12 conversion for hardware encoders so NVENC/AMF/QSV work reliably across Windows GPU drivers).
   - Enforces Global Invariant #4 (remuxable MPEG-TS):
-    - Keyframe interval: `-g <fps>`
+    - Keyframe interval: `-g <fps>` (`GOP = fps` frames, i.e. 1s)
     - Bitrate: `-b:v <bitrate_kbps>k`
     - Inline SPS/PPS headers on keyframes (`-bsf:v dump_extra=freq=keyframe` + `-mpegts_flags +resend_headers`)
     - Output: `-f mpegts pipe:1`
@@ -248,6 +252,7 @@ All v0.1 invariants remain binding, plus v0.2 additions:
 - `windows_pipeline_args_bind_monitor_index_fps_and_bitrate`
 - `windows_pipeline_args_enforce_keyframe_interval_and_inline_headers_for_all_encoders`
 - `windows_pipeline_args_emit_mpegts_to_stdout`
+- `windows_pipeline_args_handles_boundary_fps_bitrate_and_high_monitor_index_without_panicking`
 - `normalize_monitors_places_primary_first_and_handles_empty_list`
 - `format_monitor_label_shows_resolution_and_primary_tag`
 - `[windows] windows_capture_start_rejects_invalid_config`
@@ -263,15 +268,16 @@ All v0.1 invariants remain binding, plus v0.2 additions:
 - [ ] **10.3** Implement `src/hotkey/windows.rs` (Win32 `RegisterHotKey`/`UnregisterHotKey` on dedicated message-loop thread with live rebind and clean `Drop`; pure `to_win32_hotkey` mapper tested on all platforms)
 - [ ] **10.4** Implement `src/hotkey/linux.rs` (XDG `GlobalShortcuts` portal via `ashpd` with `global_shortcuts` feature, listening to `Activated` stream, graceful `PortalUnavailable` fallback to `SIGUSR1`)
 - [ ] **10.5** Add `ClipazError::Hotkey(String)` variant if needed
-- [ ] **10.6** Run `code-review` / Gemini review and resolve findings
-- [ ] **10.7** Commit, push branch, and open a PR to `main`
 
 **Specification:**
 - **Linux ScreenCast Restore Token (`src/capture/linux_portal.rs`):**
-  - `request_screen_cast_with_token(restore_token: Option<&str>) -> Result<ScreenCastHandle, ClipazError>`:
-    - Configures `SelectSourcesOptions` with `.set_persist_mode(PersistMode::ExplicitlyRevoked)` and `.set_restore_token(restore_token)`.
+  - Pure injectable retry seam `request_screen_cast_with_retry<T, F>(restore_token: Option<&str>, mut attempt: F) -> Result<T, ClipazError>` where `F: FnMut(Option<&str>) -> Result<T, ClipazError>`:
+    - Calls `attempt(restore_token)` first (treating `Some("")` as `None`).
+    - If a non-empty `restore_token` was supplied and `attempt` returns `Err(_)`, retries **exactly once** with `attempt(None)` (opening the picker cleanly) instead of failing startup.
+    - If the retry also fails, or if no token was supplied, returns that error without looping.
+  - `request_screen_cast_with_token(restore_token: Option<&str>) -> Result<ScreenCastHandle, ClipazError>` delegates to `request_screen_cast_with_retry`:
+    - Configures `SelectSourcesOptions` with `.set_persist_mode(PersistMode::ExplicitlyRevoked)` and `.set_restore_token(token)`.
     - Extracts `response.restore_token()` and stores it on `ScreenCastHandle` (`handle.restore_token() -> Option<&str>`).
-    - If a non-empty `restore_token` was supplied and the portal fails (stale/revoked token), retries once with `restore_token = None` (opening the picker cleanly) instead of failing startup.
   - Existing `request_screen_cast()` delegates to `request_screen_cast_with_token(None)`.
   - `LinuxCapture::start_with_token(config: &Config, restore_token: Option<&str>) -> Result<(Self, Option<String>), ClipazError>` returns the updated restore token for persistence in `config.toml`.
 - **Cross-Platform Hotkey Abstraction (`src/hotkey/mod.rs`):**
@@ -296,8 +302,9 @@ All v0.1 invariants remain binding, plus v0.2 additions:
 
 **Acceptance Test Cases:**
 - `win32_hotkey_mapping_sets_modifiers_norepeat_and_virtual_key_codes`
-- `portal_retry_decision_retries_once_when_restore_token_was_supplied`
-- `portal_retry_decision_does_not_retry_when_no_token_was_supplied`
+- `portal_retry_retries_once_without_token_when_stale_token_fails_and_succeeds`
+- `portal_retry_returns_error_without_looping_when_retry_also_fails`
+- `portal_retry_does_not_retry_when_no_or_empty_token_was_supplied`
 - `fake_hotkey_backend_emits_save_event_and_rebinds_cleanly`
 - `fake_hotkey_backend_shutdown_is_idempotent_on_drop`
 - `hotkey_status_reports_active_portal_unavailable_and_failed_states`
@@ -306,15 +313,15 @@ All v0.1 invariants remain binding, plus v0.2 additions:
 
 ### Slice 11: Native Desktop GUI (`egui`/`eframe`), System Tray & Entry Point (`src/ui/`, `src/tray.rs`, `src/main.rs`)
 
+> *Note:* Slice 11 may optionally be delivered as two sequential PRs (`11a`: `UiModel` + system tray; `11b`: `eframe` GUI + entry point) to keep review diffs small.
+
 **Tasks:**
 - [ ] **11.1** Add GUI & tray dependencies (`eframe`, `rfd`, `open`; Windows: `tray-icon`; Linux: `ksni`)
 - [ ] **11.2** Implement pure `UiModel` state machine in `src/ui/state.rs` (replay buffer lifecycle, settings editing/validation/apply, hotkey recording state, async save toast/status updates, tray actions) with comprehensive Tier 1 unit tests
 - [ ] **11.3** Implement cross-platform system tray in `src/tray.rs` (`TrayEvent`: `Open`, `SaveClip`, `ToggleReplayBuffer`, `Quit`; Windows `tray-icon`, Linux `ksni` pure D-Bus StatusNotifierItem)
 - [ ] **11.4** Implement `eframe`/`egui` compact control panel in `src/ui/mod.rs` (auto-start Replay Buffer on launch, close-to-tray interception, live buffer stats, Save Clip button, Hotkey recorder widget, Output folder picker + Open Folder, Replay settings form, Windows Monitor dropdown / Linux Change Screen button)
 - [ ] **11.5** Update `src/main.rs` to launch GUI by default and route `--headless` to the existing CLI/`SIGUSR1` loop (plus Windows `windows_subsystem` + `AttachConsole` for `--headless`/errors)
-- [ ] **11.6** Run `code-review` / Gemini review and resolve findings
-- [ ] **11.7** Complete Tier 3 manual verification on KDE Wayland (Linux) and Windows 10/11
-- [ ] **11.8** Commit, push branch, and open a PR to `main`
+- [ ] **11.6** Complete Tier 3 manual verification on KDE Wayland (Linux) and Windows 10/11
 
 **Specification:**
 - **Pure UI State Machine (`src/ui/state.rs`):**

@@ -3,7 +3,7 @@
 > **Status:** Archived (v0.1 MVP complete — superseded by [docs/SDD-v0.2.md](./SDD-v0.2.md)).
 
 Single source of truth for **what** the `clipaz` MVP (v0.1) did: specifications, contracts, edge cases, and task checklist.
-All implementation and testing followed the rules in [TDD.md](../TDD.md).
+All implementation and testing followed the local-only `TDD.md` guide (gitignored; core TDD rules are inlined in [docs/SDD-v0.2.md](./SDD-v0.2.md) and [.gemini/thermo-nuclear-review.md](../.gemini/thermo-nuclear-review.md)).
 
 ---
 
@@ -58,7 +58,7 @@ src/
 3. **No leaked child processes:** Any backend owning a `std::process::Child` MUST kill and reap it in `Drop`.
 4. **Remuxable MPEG-TS stream:** Capture pipelines MUST configure frequent keyframes (`key-int-max`) and inline SPS/PPS headers (`h264parse config-interval=-1`) so sliding-window bytes remux cleanly with `ffmpeg -c copy`.
 5. **No panics in production code:** Fallible operations return `Result<_, ClipazError>`.
-6. **Mandatory post-task review:** After implementing each task/slice (once tests and static checks pass), run the [code-review skill](../.agents/skills/code-review/SKILL.md) and/or a local Gemini CLI audit against [.gemini/thermo-nuclear-review.md](../.gemini/thermo-nuclear-review.md) (automated on PRs via `.github/workflows/gemini-review.yml`), and address valid findings before marking the slice complete or committing.
+6. **Mandatory post-task review:** After implementing each task/slice (once tests and static checks pass), run the local `code-review` skill and/or a local Gemini CLI audit against [.gemini/thermo-nuclear-review.md](../.gemini/thermo-nuclear-review.md) (automated on PRs via `.github/workflows/gemini-review.yml`), and address valid findings before marking the slice complete or committing.
 7. **Branch & PR per completed slice:** Implement each SDD slice on a dedicated branch (e.g., `feat/slice-0-config`). Once all tasks, tests, static checks, and code review pass, commit, push the branch, and open a Pull Request to `main`.
 
 ---

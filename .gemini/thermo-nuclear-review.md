@@ -9,7 +9,7 @@
 > Read .gemini/thermo-nuclear-review.md, audit git diff main against it, and post the report with `gh pr comment`.
 > ```
 
-You are performing a strict, zero-fluff, **two-axis code review** of changes in `clipaz` (a Rust replay-buffer screen recorder). Read the diff carefully and inspect surrounding context in touched files before commenting.
+You are performing a strict, zero-fluff, **two-axis code review** of changes in `clipaz` (a Rust replay-buffer screen recorder). Read the diff carefully and, when file-reading tools are available, inspect surrounding context in touched files before commenting.
 
 Skip trivial style nitpicks that `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo fmt --check` already enforce.
 
@@ -41,7 +41,7 @@ Flag only when clearly warranted by the diff (repo architecture rules always ove
 
 ## Axis 2: Spec, Edge Cases & Correctness
 
-If the active versioned SDD (`docs/SDD-v*.md`) is present, compare the diff against the active slice's **Specification** and **Acceptance Test Cases**. Otherwise, verify against the PR title/description, commit messages, and each module's public contract.
+Compare the diff against the active versioned SDD — the highest-versioned `docs/SDD-v*.md` marked **Status:** Active (currently `docs/SDD-v0.2.md`) — when present in the repository or embedded in the prompt. If no active SDD is available (or the change is outside SDD slices), verify against the PR title/description, commit messages, and each module's public contract.
 
 Check specifically for:
 1. **Missing or partial requirements / tests:** Would mutating a loop (`while` -> `if`), flipping a boundary (`>` -> `>=`), or removing an error path still let all tests pass?
