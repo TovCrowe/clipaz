@@ -37,23 +37,80 @@ jobs:
             echo "has_key=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Prepare review prompt
+        id: prepare_prompt
+        if: steps.check_key.outputs.has_key == 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          DIFF_FILE=".gemini/pr-diff.patch"
+          PROMPT_FILE="$(mktemp)"
+          trap 'rm -f "$PROMPT_FILE"' EXIT
+
+          git diff -U5 "origin/${BASE_REF}...HEAD" > "$DIFF_FILE"
+          DIFF_SIZE=$(wc -c < "$DIFF_FILE")
+          MAX_DIFF_BYTES=80000
+
+          {
+            echo "Perform the Thermo-Nuclear Review on this pull request."
+            echo
+            echo "IMPORTANT (rate-limit budget): The full review rubric, PR metadata, commit log, and unified diff are ALREADY embedded below. Do NOT re-read \`.gemini/thermo-nuclear-review.md\` and do NOT run \`git log\` or \`git diff\`. Output ONLY the final markdown review report in a SINGLE response without tool calls unless the diff is truncated or you strictly must inspect a surrounding line in a touched file to verify a bug."
+            echo
+            echo "## Review Rubric"
+            cat .gemini/thermo-nuclear-review.md
+            echo
+            echo "## Pull Request Metadata"
+            printf 'PR Title: %s\n' "$PR_TITLE"
+            printf 'Base Branch: origin/%s\n' "$BASE_REF"
+            if [ -n "${PR_BODY:-}" ]; then
+              echo
+              echo "### PR Description"
+              printf '%s\n' "${PR_BODY:0:4000}"
+            fi
+            echo
+            echo "## Commits"
+            echo '```text'
+            git log "origin/${BASE_REF}..HEAD" --oneline
+            echo '```'
+            echo
+            echo "## Changed Files"
+            echo '```text'
+            git diff --stat "origin/${BASE_REF}...HEAD"
+            echo '```'
+            echo
+            echo "## Unified Diff"
+            echo '```diff'
+            if [ "$DIFF_SIZE" -le "$MAX_DIFF_BYTES" ]; then
+              cat "$DIFF_FILE"
+              rm -f "$DIFF_FILE"
+            else
+              head -c "$MAX_DIFF_BYTES" "$DIFF_FILE"
+              echo
+              echo "# [Diff truncated at ${MAX_DIFF_BYTES} of ${DIFF_SIZE} bytes; full diff is saved at ${DIFF_FILE} if needed.]"
+            fi
+            echo '```'
+          } > "$PROMPT_FILE"
+
+          DELIM="EOF_$(cat /proc/sys/kernel/random/uuid)"
+          {
+            echo "prompt<<${DELIM}"
+            cat "$PROMPT_FILE"
+            echo
+            echo "${DELIM}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Run Gemini CLI review
         id: gemini_review
         if: steps.check_key.outputs.has_key == 'true'
         uses: google-github-actions/run-gemini-cli@v0
         env:
           GEMINI_CLI_TRUST_WORKSPACE: 'true'
-          BASE_REF: ${{ github.base_ref }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
         with:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
-          prompt: |
-            Read `.gemini/thermo-nuclear-review.md` and perform the Thermo-Nuclear Review on this pull request.
-
-            PR Title: ${{ github.event.pull_request.title }}
-            Base Branch: origin/${{ github.base_ref }}
-
-            Inspect `git log origin/${{ github.base_ref }}..HEAD --oneline` and `git diff origin/${{ github.base_ref }}...HEAD`, read any modified or newly added files in full for context, and output ONLY the final markdown review report following the Required Output Format in `.gemini/thermo-nuclear-review.md`.
+          prompt: ${{ steps.prepare_prompt.outputs.prompt }}
           settings: |
             {
               "tools": {
@@ -61,11 +118,7 @@ jobs:
                   "read_file",
                   "list_directory",
                   "glob",
-                  "grep_search",
-                  "run_shell_command(git diff)",
-                  "run_shell_command(git log)",
-                  "run_shell_command(git show)",
-                  "run_shell_command(git status)"
+                  "grep_search"
                 ]
               }
             }
