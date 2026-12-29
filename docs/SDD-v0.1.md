@@ -3,7 +3,7 @@
 > **Status:** Archived (v0.1 MVP complete — superseded by [docs/SDD-v0.2.md](./SDD-v0.2.md)).
 
 Single source of truth for **what** the `clipaz` MVP (v0.1) did: specifications, contracts, edge cases, and task checklist.
-All implementation and testing followed the local-only `TDD.md` guide (gitignored; core TDD rules are inlined in [docs/SDD-v0.2.md](./SDD-v0.2.md) and [.gemini/thermo-nuclear-review.md](../.gemini/thermo-nuclear-review.md)).
+All implementation and testing followed the canonical TDD & static-check rules documented in [docs/SDD-v0.2.md](./SDD-v0.2.md) (Global Invariant #11) and [.gemini/thermo-nuclear-review.md](../.gemini/thermo-nuclear-review.md).
 
 ---
 

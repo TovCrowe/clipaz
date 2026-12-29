@@ -3,7 +3,7 @@
 > **Status:** Active specification for `clipaz` v0.2.0 (supersedes [docs/SDD-v0.1.md](./SDD-v0.1.md)).
 
 Single source of truth for **what** `clipaz` v0.2 must do: specifications, contracts, edge cases, and the canonical v0.2 task checklist (superseding the legacy v0.1 `TASKS.md` tracker).
-All implementation and testing MUST follow the TDD & static-check rules inlined in Global Invariant #11 below (also mirrored in the local-only, gitignored `TDD.md` guide).
+All implementation and testing MUST follow the canonical TDD & static-check rules in Global Invariant #11 below and [.gemini/thermo-nuclear-review.md](../.gemini/thermo-nuclear-review.md).
 
 ---
 
