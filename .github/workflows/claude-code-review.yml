@@ -1,0 +1,64 @@
+name: Claude Code PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: claude-code-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  id-token: write
+
+jobs:
+  review:
+    name: Thermo-Nuclear Review (Claude)
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check Claude auth secret
+        id: check_auth
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "has_auth=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping Claude Code PR Review because neither CLAUDE_CODE_OAUTH_TOKEN nor ANTHROPIC_API_KEY secret is configured. Add one under Settings -> Secrets and variables -> Actions."
+            echo "has_auth=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Claude Code review
+        if: steps.check_auth.outputs.has_auth == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN == '' && secrets.ANTHROPIC_API_KEY || '' }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: |
+            Read `.gemini/thermo-nuclear-review.md` and perform the Thermo-Nuclear Review on pull request #${{ github.event.pull_request.number }}.
+
+            Repository: ${{ github.repository }}
+            PR Number: ${{ github.event.pull_request.number }}
+            Base Branch: origin/${{ github.base_ref }}
+
+            Steps:
+            1. Inspect the PR title and description with `gh pr view ${{ github.event.pull_request.number }}`.
+            2. Inspect `git log origin/${{ github.base_ref }}..HEAD --oneline` and `git diff origin/${{ github.base_ref }}...HEAD`.
+            3. Read any modified or newly added files in full for surrounding context.
+            4. Post ONLY the final markdown review report as a single PR comment using `gh pr comment ${{ github.event.pull_request.number }}`, following the Required Output Format in `.gemini/thermo-nuclear-review.md`. Do not modify any repository files.
+          claude_args: >-
+            --max-turns 15
+            --allowedTools "Read,Glob,Grep,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
