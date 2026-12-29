@@ -26,6 +26,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # Runs unconditionally on every PR (including fork PRs without secrets)
+      # so regressions in the prompt-preparation script fail CI immediately.
       - name: Test prompt preparation script
         run: python3 -m unittest discover -s .github/scripts -v
 
@@ -63,7 +65,9 @@ jobs:
           prompt: ${{ steps.prepare_prompt.outputs.prompt }}
           # Verified against @google/gemini-cli@0.74.1: `tools.core: []` is
           # truthy and disables all core tool registration (`[].some(...)` is
-          # false). `tools.exclude` lists all built-in tools as defense-in-depth.
+          # false). `tools.exclude` lists all 0.74.1 built-in tools as
+          # defense-in-depth; re-audit both `tools.core: []` behavior and this
+          # exclude list whenever `gemini_cli_version` is bumped.
           settings: |
             {
               "tools": {
@@ -100,6 +104,12 @@ jobs:
                 ]
               }
             }
+
+      - name: Fail if Gemini review output is empty
+        if: steps.check_key.outputs.has_key == 'true' && steps.gemini_review.outputs.summary == ''
+        run: |
+          echo "::error::Gemini CLI review completed without producing a summary; failing instead of silently skipping the PR comment."
+          exit 1
 
       - name: Post or update review comment on PR
         if: steps.check_key.outputs.has_key == 'true' && steps.gemini_review.outputs.summary != ''
