@@ -11,7 +11,7 @@ v0.1 is a Linux command-line replay buffer. v0.2 turns it into a windowed app th
 **In**
 - Windows screen capture through `ffmpeg.exe`.
 - One window: status, save button, settings. It replaces the CLI on both systems.
-- A global save hotkey on Windows, with a sound to confirm the save.
+- A global save hotkey on Windows (with a sound to confirm the save) and on Linux via the XDG `GlobalShortcuts` portal (keeping `SIGUSR1` as a fallback).
 - Settings that survive a restart.
 
 **Out**
@@ -24,7 +24,7 @@ v0.1 is a Linux command-line replay buffer. v0.2 turns it into a windowed app th
 | Config file format | `eframe` already stores settings. |
 | Key-recorder widget | A text field (`Ctrl+F10`) does the job. |
 | Monitor names and list | A monitor number does the job. |
-| New Linux features (portal hotkeys, remembered screen choice) | Linux gets the new window and keeps its current capture and `SIGUSR1` save. |
+| Remembered Linux screen choice | On Linux, the screen picker still opens on every launch. |
 | Audio | Its own version. |
 
 ## 2. Design
@@ -50,6 +50,7 @@ window ───────────┘                 │
 | `src/engine.rs` | New: engine thread, `Command`, `Status`, `Event` |
 | `src/gui.rs` | New: the window |
 | `src/hotkey.rs` | New, Windows only |
+| `src/hotkey_linux.rs` | New, Linux only: XDG `GlobalShortcuts` portal watcher |
 | `src/app.rs` | Add `is_capturing()` |
 | `src/capture/mod.rs`, `src/saver.rs` | Hide child console windows on Windows |
 | `src/main.rs` | Reduced to startup, the Linux signal watcher and a clean exit |
@@ -57,7 +58,7 @@ window ───────────┘                 │
 
 `buffer.rs`, `config.rs`, `error.rs` and the Linux capture files stay as they are.
 
-**New dependencies:** `eframe` (with `persistence`), `serde`, `dirs`, `rfd`. Windows only: `global-hotkey`, and `windows-sys` for `MessageBeep` only (`CREATE_NO_WINDOW` needs just the standard library).
+**New dependencies:** `eframe` (with `persistence`), `serde`, `dirs`, `rfd`. Linux enables the `global_shortcuts` feature on the existing `ashpd` dependency. Windows only: `global-hotkey`, and `windows-sys` for `MessageBeep` only (`CREATE_NO_WINDOW` needs just the standard library).
 
 ## 3. Rules
 
@@ -234,7 +235,7 @@ At the end, clipaz is a GUI app on both systems and the CLI is gone.
 - Closing the window closes it at once. `main` then sends `Quit` and waits for the engine, so nothing on screen freezes. It waits as long as a save needs. Only if capture is still `Starting` does it give up after 20 seconds, because an open Linux screen picker could block the engine forever.
 - On Linux, `SIGUSR1` sends `Save`. `SIGINT` and `SIGTERM` close the window, so `Ctrl+C`, `pkill` and logging out take the same clean exit.
 - Settings are stored through `eframe`. If they are missing or unreadable, defaults are used.
-- Monitor and Hotkey are hidden on Linux, where the portal picks the screen and `SIGUSR1` triggers the save.
+- Monitor is hidden on Linux, where the portal picks the screen. The editable Hotkey text field is Windows-only; Slice 11 adds the Linux portal hotkey row.
 
 **Tests**
 - `settings_survive_a_round_trip`
@@ -291,6 +292,43 @@ These run in the Windows CI job:
 - [ ] A hotkey used by another app shows an error, and the old one still works
 - [ ] After Win+L and unlocking, recording resumes by itself
 - [ ] A monitor number that does not exist shows an error, not a restart loop
+
+---
+
+### Slice 11: Linux portal hotkey
+
+At the end, Linux (KDE Wayland and other desktops supporting `org.freedesktop.portal.GlobalShortcuts`) has a built-in global save hotkey without requiring manual `pkill -USR1 clipaz` setup.
+
+**Tasks**
+- [ ] 11.1 Enable `global_shortcuts` on `ashpd` and implement `src/hotkey_linux.rs`
+- [ ] 11.2 Wire the portal hotkey watcher in `src/main.rs` and display/configure the shortcut in `src/gui.rs` on Linux
+- [ ] 11.3 Update `README.md` with Linux portal hotkey behaviour (keeping `SIGUSR1` documented as fallback)
+
+**Spec**
+- `src/hotkey_linux.rs` opens an `org.freedesktop.portal.GlobalShortcuts` session on a dedicated background thread using `futures_lite::future::block_on` (never blocking the UI thread).
+- The shortcut uses ID `"save-clip"`, description `"Save replay clip"`, and preferred trigger `"CTRL+F10"` (XDG Shortcuts syntax).
+- Startup calls `ListShortcuts` first. If `"save-clip"` is already registered in the session, it reuses the existing binding without calling `BindShortcuts` (avoiding a repeated portal dialog on every launch). Otherwise it calls `BindShortcuts`.
+- When the portal emits `Activated` for `"save-clip"`, the watcher sends `Command::Save` straight to the engine and never goes through the UI. Unknown shortcut IDs are ignored.
+- When the portal emits `ShortcutsChanged`, the watcher updates its shared `LinuxHotkeyStatus` and requests a UI repaint.
+- `LinuxHotkeyStatus` is one of `Binding`, `Bound { trigger: Option<String>, can_configure: bool }`, or `Unavailable(String)`. If the portal is absent, denied, or fails, startup still succeeds, status becomes `Unavailable`, and `SIGUSR1` continues to work.
+- In `src/gui.rs` on Linux, the Hotkey row displays the active trigger description (e.g. `Ctrl+F10`, or `Not set` when bound with an empty trigger) or the `Unavailable` fallback note. When `can_configure` is true (portal version >= 2), a **Configure…** button sends a non-blocking request to the background thread to call `ConfigureShortcuts`; on v1 portals, show a short hint to change it in System Settings.
+- Closing the window signals the watcher to stop and closes the portal session cleanly without hanging exit.
+- Pure helpers (`ensure_save_shortcut_bound`, `status_from_shortcuts`, `dispatch_activation`) take injectable closures / plain data so unit tests need no live D-Bus portal.
+
+**Tests**
+These run in the Linux CI job:
+- `ensure_bound_reuses_existing_save_shortcut_without_rebinding`
+- `ensure_bound_calls_bind_when_save_shortcut_is_missing`
+- `ensure_bound_propagates_list_and_bind_errors`
+- `status_from_shortcuts_reports_bound_trigger_or_not_set`
+- `dispatch_activation_sends_save_only_for_save_clip_id`
+
+**Check on KDE Wayland**
+- [ ] Pressing the bound shortcut saves a clip while clipaz is minimised and another app or fullscreen game has focus
+- [ ] Restarting clipaz remembers the shortcut without popping up the bind dialog again
+- [ ] Clicking **Configure…** (or changing the shortcut in KDE System Settings) updates the displayed hotkey live
+- [ ] `pkill -USR1 clipaz` still saves as a fallback
+- [ ] Closing the window exits cleanly with no hanging background thread
 
 ## 5. Known limits
 
