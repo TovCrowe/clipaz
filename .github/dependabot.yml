@@ -5,8 +5,8 @@ updates:
     schedule:
       interval: weekly
     groups:
-      cargo-minor-patch:
-        update-types: [minor, patch]
+      cargo-patch:
+        update-types: [patch]
 
   - package-ecosystem: github-actions
     directory: /
