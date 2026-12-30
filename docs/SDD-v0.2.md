@@ -47,7 +47,7 @@ window ───────────┘                 │
 |---|---|
 | `src/capture/windows.rs` | New: FFmpeg arguments, encoder choice, `WindowsCapture` |
 | `src/settings.rs` | New: what the user can change, and conversion to `Config` |
-| `src/engine.rs` | New: engine thread, `Command`, `Status` |
+| `src/engine.rs` | New: engine thread, `Command`, `Status`, `Event` |
 | `src/gui.rs` | New: the window |
 | `src/hotkey.rs` | New, Windows only |
 | `src/app.rs` | Add `is_capturing()` |
@@ -158,10 +158,12 @@ Engine
 enum Command { Start(Settings), Stop, Save, Quit }
 enum State   { Stopped, Starting, Recording, Reconnecting(String), Failed(String) }
 struct Status { state: State, buffered_bytes: usize, last_save: Option<Result<PathBuf, String>> }
+enum Event   { Changed, Saved, SaveFailed }
 ```
 
 - The logic is two plain methods, `handle(Command)` and `tick(now: Instant)`. The thread only calls them: `handle` on each command, `tick` every 500 ms. Tests call them directly, with no threads or sleeping.
-- It receives two functions: one that starts an `App` from `Settings` (tests pass a fake) and one that is called after each status change or save.
+- It receives three things: a function that starts an `App` from `Settings` (tests pass a fake), a function to call with each `Event`, and `reconnect: bool`, which `main` sets to true on Windows and false on Linux.
+- Every save sends exactly one `Saved` or `SaveFailed`. Every other status change sends `Changed`.
 - `Start` stops any running capture before starting the new one. The old buffer is lost.
 - `Starting` becomes `Recording` when the first bytes arrive.
 - `Save` works in every state and saves whatever is buffered. With nothing buffered, or if the save fails, `last_save` is set to an error. The state does not change.
@@ -174,8 +176,8 @@ When capture ends by itself:
 |---|---|
 | The start function returns an error, at any time | `Failed(reason)`. For example, FFmpeg is missing. This also ends `Reconnecting`. |
 | Before any bytes arrived, after `Start` | `Failed(reason)`. A wrong monitor number or bad driver will not fix itself. |
-| While recording, on Windows | `Reconnecting(reason)`. Try again every 2 seconds until bytes arrive, or until `Stop` or `Start`. |
-| While recording, on Linux | `Failed(reason)`. Restarting would reopen the screen picker. |
+| While recording, with `reconnect` on (Windows) | `Reconnecting(reason)`. Try again every 2 seconds until bytes arrive, or until `Stop` or `Start`. |
+| While recording, with `reconnect` off (Linux) | `Failed(reason)`. Restarting would reopen the screen picker. |
 
 Reconnecting is required, not a nicety: `ddagrab` exits whenever Windows takes the screen away, which includes the lock screen, UAC prompts, resolution changes and some fullscreen switches. Retries have no limit on purpose, since a screen can stay locked for hours. Each one is cheap (the encoder is already chosen), and the window shows the reason and a Stop button.
 
@@ -191,7 +193,10 @@ Reconnecting is required, not a nicety: `ddagrab` exits whenever Windows takes t
 - `save_while_reconnecting_uses_old_buffer_until_retry`
 - `stop_cancels_reconnecting`
 - `save_reports_path_and_failed_save_keeps_recording`
+- `each_save_sends_one_saved_or_save_failed_event`
 - `start_replaces_running_capture`
+- `quit_while_recording_stops_capture`
+- `quit_while_reconnecting_stops_retrying`
 
 ---
 
@@ -226,7 +231,7 @@ At the end, clipaz is a GUI app on both systems and the CLI is gone.
 - Stop becomes Start when `Stopped` or `Failed`. Save clip is disabled when nothing is buffered.
 - `Failed` and `Reconnecting` show their reason in place of "Recording". A failed save shows its error where the file name goes.
 - Apply is enabled when something changed. It stores the settings and sends `Start`.
-- Closing the window closes it at once. `main` then sends `Quit` and waits for the engine, so nothing on screen freezes. After 20 seconds it exits anyway, in case the engine is stuck behind an open Linux screen picker.
+- Closing the window closes it at once. `main` then sends `Quit` and waits for the engine, so nothing on screen freezes. It waits as long as a save needs. Only if capture is still `Starting` does it give up after 20 seconds, because an open Linux screen picker could block the engine forever.
 - On Linux, `SIGUSR1` sends `Save`. `SIGINT` and `SIGTERM` close the window, so `Ctrl+C`, `pkill` and logging out take the same clean exit.
 - Settings are stored through `eframe`. If they are missing or unreadable, defaults are used.
 - Monitor and Hotkey are hidden on Linux, where the portal picks the screen and `SIGUSR1` triggers the save.
@@ -272,7 +277,7 @@ At the end, v0.2.0 can be handed to someone else.
 - Its event handler sends `Save` straight to the engine and never goes through the UI. React to `Pressed` only.
 - Apply calls `rebind`, which registers the new hotkey first and removes the old one only if that worked. If the new one is invalid or already taken, show the error beside the field, and keep and store the old hotkey. Other changed settings still apply.
 - `rebind` receives its register and unregister steps as functions, so tests need no real hotkeys.
-- The sound comes from `MessageBeep`, called from the engine's "something changed" function.
+- The sound comes from `MessageBeep`, called on the engine's `Saved` and `SaveFailed` events.
 
 **Tests**
 These run in the Windows CI job:
