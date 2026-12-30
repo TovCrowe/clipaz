@@ -233,6 +233,7 @@ impl ClipazGui {
                 LinuxHotkeyStatus::Bound {
                     trigger,
                     can_configure,
+                    configure_error,
                 } => {
                     ui.label(trigger.as_deref().unwrap_or("Not set"));
                     if can_configure {
@@ -241,6 +242,13 @@ impl ClipazGui {
                         }
                     } else {
                         ui.label(egui::RichText::new("(change it in System Settings)").weak());
+                    }
+                    if let Some(err) = configure_error {
+                        ui.label(
+                            egui::RichText::new("Could not open shortcut settings")
+                                .color(COLOR_FAILED),
+                        )
+                        .on_hover_text(err);
                     }
                 }
                 LinuxHotkeyStatus::Unavailable(reason) => {

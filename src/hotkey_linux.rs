@@ -4,6 +4,7 @@
 //! except to publish a [`LinuxHotkeyStatus`] and request a repaint, and key
 //! presses go straight to the capture engine as [`Command::Save`].
 
+use std::cell::RefCell;
 use std::fs;
 use std::future::Future;
 use std::io;
@@ -34,12 +35,19 @@ const SAVE_CLIP_DESCRIPTION: &str = "Save replay clip";
 /// Suggested trigger in XDG Shortcuts syntax; the desktop has the final say.
 const PREFERRED_TRIGGER: &str = "CTRL+F10";
 
+const PORTAL_BUS_NAME: &str = "org.freedesktop.portal.Desktop";
+
 /// First portal version that supports `ConfigureShortcuts`.
 const CONFIGURE_MIN_VERSION: u32 = 2;
 
 /// How long registration is retried while the portal notices a new desktop entry.
 const REGISTER_RETRY_FOR: Duration = Duration::from_secs(2);
 const REGISTER_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// How long one setup call may go unanswered before the portal counts as stuck.
+/// Longer than the retry window, since the first call may have to start the portal.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pause before binding again after a portal restart, so a crash loop stays cheap.
+const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 /// Upper bound for each D-Bus cleanup call, so a stuck portal cannot hang exit.
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -54,9 +62,25 @@ pub enum LinuxHotkeyStatus {
         trigger: Option<String>,
         /// Whether the portal can open its own shortcut configuration.
         can_configure: bool,
+        /// Why the last attempt to open that configuration failed.
+        configure_error: Option<String>,
     },
     /// The hotkey cannot be used, with the reason.
     Unavailable(String),
+}
+
+/// Why a portal session ended without being asked to stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionEnd {
+    /// The portal process went away, taking the session with it. Worth binding again.
+    PortalRestarted,
+    Failed(String),
+}
+
+impl From<String> for SessionEnd {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
 }
 
 /// Shortcut ID and user-readable trigger, detached from the portal types.
@@ -116,6 +140,25 @@ impl PortalHotkeyWatcher {
     where
         F: Fn() + Send + 'static,
     {
+        Self::spawn_with(on_change, async move |stop_rx, configure_rx, publish| {
+            watch(&engine_tx, &configure_rx, &stop_rx, publish).await
+        })
+    }
+
+    /// Runs `run` on the watcher thread and publishes its error as `Unavailable`.
+    ///
+    /// `run` must return once its first argument, the stop channel, is closed.
+    fn spawn_with<F, R>(on_change: F, run: R) -> Self
+    where
+        F: Fn() + Send + 'static,
+        R: AsyncFnOnce(
+                async_channel::Receiver<()>,
+                async_channel::Receiver<()>,
+                &dyn Fn(LinuxHotkeyStatus),
+            ) -> Result<(), String>
+            + Send
+            + 'static,
+    {
         let status = Arc::new(Mutex::new(LinuxHotkeyStatus::Binding));
         let (configure_tx, configure_rx) = async_channel::bounded(1);
         let (stop_tx, stop_rx) = async_channel::bounded(1);
@@ -128,9 +171,7 @@ impl PortalHotkeyWatcher {
                     set_status(&thread_status, next);
                     on_change();
                 };
-                if let Err(reason) =
-                    future::block_on(watch(&engine_tx, &configure_rx, &stop_rx, &publish))
-                {
+                if let Err(reason) = future::block_on(run(stop_rx, configure_rx, &publish)) {
                     publish(LinuxHotkeyStatus::Unavailable(reason));
                 }
             });
@@ -184,34 +225,85 @@ fn set_status(status: &Mutex<LinuxHotkeyStatus>, next: LinuxHotkeyStatus) {
     *status.lock().unwrap_or_else(PoisonError::into_inner) = next;
 }
 
+/// Runs `work` until it finishes, or returns `None` as soon as `stop_rx` closes.
+async fn until_stopped<T>(
+    stop_rx: &async_channel::Receiver<()>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    future::or(
+        async {
+            let _ = stop_rx.recv().await;
+            None
+        },
+        async { Some(work.await) },
+    )
+    .await
+}
+
+/// Waits for `work` for at most `limit`, returning `None` if it takes longer.
+async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
+    future::or(async { Some(work.await) }, async {
+        Timer::after(limit).await;
+        None
+    })
+    .await
+}
+
 /// Runs the hotkey until `stop_rx` closes (`Ok`) or the portal fails (`Err`).
 async fn watch(
     engine_tx: &mpsc::Sender<Command>,
     configure_rx: &async_channel::Receiver<()>,
     stop_rx: &async_channel::Receiver<()>,
-    publish: &impl Fn(LinuxHotkeyStatus),
+    publish: &dyn Fn(LinuxHotkeyStatus),
 ) -> Result<(), String> {
-    let stopped = async {
-        let _ = stop_rx.recv().await;
-        Ok(None)
-    };
+    // Only once per launch: if the program file is replaced while clipaz runs,
+    // its path is no longer valid for the entry when the portal restarts.
+    install_desktop_entry()?;
+    rebind_after_restarts(stop_rx, publish, RECONNECT_DELAY, async || {
+        connect_and_run(engine_tx, configure_rx, stop_rx, publish).await
+    })
+    .await
+}
+
+/// Repeats `run` for as long as it ends because the portal restarted.
+async fn rebind_after_restarts(
+    stop_rx: &async_channel::Receiver<()>,
+    publish: &dyn Fn(LinuxHotkeyStatus),
+    delay: Duration,
+    mut run: impl AsyncFnMut() -> Result<(), SessionEnd>,
+) -> Result<(), String> {
+    loop {
+        match run().await {
+            Ok(()) => return Ok(()),
+            Err(SessionEnd::Failed(reason)) => return Err(reason),
+            Err(SessionEnd::PortalRestarted) => {
+                publish(LinuxHotkeyStatus::Binding);
+                if until_stopped(stop_rx, Timer::after(delay)).await.is_none() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+async fn connect_and_run(
+    engine_tx: &mpsc::Sender<Command>,
+    configure_rx: &async_channel::Receiver<()>,
+    stop_rx: &async_channel::Receiver<()>,
+    publish: &dyn Fn(LinuxHotkeyStatus),
+) -> Result<(), SessionEnd> {
     // The portal fixes a connection's app ID at its first call, so the hotkey
     // cannot share ashpd's global connection with screen capture.
-    let connect = async {
-        zbus::Connection::session()
-            .await
-            .map(Some)
-            .map_err(|err| format!("could not connect to D-Bus: {err}"))
-    };
-    let Some(connection) = future::or(stopped, connect).await? else {
+    let Some(connection) = until_stopped(stop_rx, zbus::Connection::session()).await else {
         return Ok(());
     };
+    let connection = connection.map_err(|err| format!("could not connect to D-Bus: {err}"))?;
 
     let result = run_session(&connection, engine_tx, configure_rx, stop_rx, publish).await;
 
     // Leaving the bus also makes the portal drop a session or dialog that was
     // still being set up when the window closed.
-    with_timeout(connection.close()).await;
+    let _ = within(CLOSE_TIMEOUT, connection.close()).await;
     result
 }
 
@@ -220,133 +312,168 @@ async fn run_session(
     engine_tx: &mpsc::Sender<Command>,
     configure_rx: &async_channel::Receiver<()>,
     stop_rx: &async_channel::Receiver<()>,
-    publish: &impl Fn(LinuxHotkeyStatus),
-) -> Result<(), String> {
-    let stopped = async {
-        let _ = stop_rx.recv().await;
-        Ok(None)
-    };
-    let setup = async {
-        install_desktop_entry()?;
-        start_shortcuts(
-            async || register_app_id(connection).await,
-            async || open_session(connection).await,
-            async |opened: &PortalSession| {
-                bind_save_shortcut(&opened.portal, &opened.session).await
-            },
-        )
-        .await
-        .map(Some)
-    };
-    let Some((opened, shortcuts)) = future::or(stopped, setup).await? else {
+    publish: &dyn Fn(LinuxHotkeyStatus),
+) -> Result<(), SessionEnd> {
+    let setup = start_shortcuts(
+        async || Ok(register_app_id(connection).await?),
+        async || {
+            within(REPLY_TIMEOUT, open_session(connection))
+                .await
+                .unwrap_or_else(|| Err(NOT_RESPONDING.to_string()))
+                .map_err(SessionEnd::Failed)
+        },
+        async |opened: &mut PortalSession| {
+            // No time limit: this waits for the user to answer the dialog.
+            future::or(
+                session_end(&mut opened.closed, &mut opened.owner_changed),
+                async { Ok(bind_save_shortcut(&opened.portal, &opened.session).await?) },
+            )
+            .await
+        },
+    );
+    let Some(ready) = until_stopped(stop_rx, setup).await else {
         return Ok(());
     };
+    let (opened, shortcuts) = ready?;
     let PortalSession {
         portal,
         session,
         mut activated,
         mut changed,
+        mut closed,
+        mut owner_changed,
     } = opened;
 
-    let can_configure = portal.version() >= CONFIGURE_MIN_VERSION;
-    publish(status_from_shortcuts(&shortcuts, can_configure));
-
-    let stopped = async {
-        let _ = stop_rx.recv().await;
-        Ok(())
+    let can_configure = supports_configure(portal.version());
+    let current = RefCell::new(status_from_shortcuts(&shortcuts, can_configure));
+    let show = |next: LinuxHotkeyStatus| {
+        current.replace(next.clone());
+        publish(next);
     };
+    publish(current.borrow().clone());
+
     let activations = async {
         while let Some(event) = activated.next().await {
             dispatch_activation(event.shortcut_id(), engine_tx);
         }
-        Err("lost the connection to the desktop portal".to_string())
+        Err(lost_connection())
     };
     let changes = async {
         while let Some(event) = changed.next().await {
             let shortcuts: Vec<_> = event.shortcuts().iter().map(BoundShortcut::from).collect();
-            publish(status_from_shortcuts(&shortcuts, can_configure));
+            show(status_from_shortcuts(&shortcuts, can_configure));
         }
-        Err("lost the connection to the desktop portal".to_string())
-    };
-    let session_closed = async {
-        let mut closed = session
-            .receive_closed()
-            .await
-            .map_err(|err| format!("could not watch the shortcut session: {err}"))?
-            .boxed_local();
-        closed.next().await;
-        Err("the desktop closed the shortcut session".to_string())
+        Err(lost_connection())
     };
     // Runs beside the activation loop so an open settings window cannot delay saves.
     let configuration = async {
         while configure_rx.recv().await.is_ok() {
-            if let Err(err) = portal
+            let error = portal
                 .configure_shortcuts(&session, None, Default::default())
                 .await
-            {
-                eprintln!("Warning: could not open shortcut settings: {err}");
-            }
+                .err()
+                .map(|err| err.to_string());
+            let next = with_configure_error(current.borrow().clone(), error);
+            show(next);
         }
         future::pending().await
     };
-
-    let result = future::or(
-        stopped,
+    let events = future::or(
+        activations,
         future::or(
-            activations,
-            future::or(changes, future::or(session_closed, configuration)),
+            changes,
+            future::or(session_end(&mut closed, &mut owner_changed), configuration),
         ),
-    )
-    .await;
+    );
+    let result = until_stopped(stop_rx, events).await.unwrap_or(Ok(()));
 
-    with_timeout(session.close()).await;
+    if result != Err(SessionEnd::PortalRestarted) {
+        let _ = within(CLOSE_TIMEOUT, session.close()).await;
+    }
     result
 }
 
-/// Waits for a cleanup call for at most [`CLOSE_TIMEOUT`], ignoring its outcome.
-async fn with_timeout<T>(cleanup: impl Future<Output = T>) {
+const NOT_RESPONDING: &str = "the desktop portal is not responding";
+
+fn lost_connection() -> SessionEnd {
+    SessionEnd::Failed("lost the connection to the desktop portal".to_string())
+}
+
+/// Waits until the portal closes the session or restarts. Never returns `Ok`.
+async fn session_end<T>(
+    closed: &mut Boxed<()>,
+    owner_changed: &mut Boxed<()>,
+) -> Result<T, SessionEnd> {
     future::or(
+        // Checked first: a portal that exits may also close its sessions.
         async {
-            let _ = cleanup.await;
+            match owner_changed.next().await {
+                Some(()) => Err(SessionEnd::PortalRestarted),
+                None => Err(lost_connection()),
+            }
         },
         async {
-            Timer::after(CLOSE_TIMEOUT).await;
+            match closed.next().await {
+                Some(()) => Err(SessionEnd::Failed(
+                    "the desktop closed the shortcut session".to_string(),
+                )),
+                None => Err(lost_connection()),
+            }
         },
     )
-    .await;
+    .await
 }
 
 /// Registers the app ID, opens a session and binds the shortcut, in that order.
 ///
 /// A failed step stops the sequence: a session without the app ID would store the
-/// shortcut under the wrong app. Binding always happens, exactly once, because
-/// shortcuts from earlier sessions stay inactive until they are bound again.
-async fn start_shortcuts<S>(
-    register_app_id: impl AsyncFnOnce() -> Result<(), String>,
-    create_session: impl AsyncFnOnce() -> Result<S, String>,
-    bind: impl AsyncFnOnce(&S) -> Result<Vec<BoundShortcut>, String>,
-) -> Result<(S, Vec<BoundShortcut>), String> {
+/// shortcut under the wrong app. Binding always happens, because shortcuts from
+/// earlier sessions stay inactive until they are bound again.
+async fn start_shortcuts<S, E>(
+    register_app_id: impl AsyncFnOnce() -> Result<(), E>,
+    create_session: impl AsyncFnOnce() -> Result<S, E>,
+    bind: impl AsyncFnOnce(&mut S) -> Result<Vec<BoundShortcut>, E>,
+) -> Result<(S, Vec<BoundShortcut>), E> {
     register_app_id().await?;
-    let session = create_session().await?;
-    let shortcuts = bind(&session).await?;
+    let mut session = create_session().await?;
+    let shortcuts = bind(&mut session).await?;
     Ok((session, shortcuts))
 }
 
 async fn register_app_id(connection: &zbus::Connection) -> Result<(), String> {
-    let deadline = Instant::now() + REGISTER_RETRY_FOR;
+    let app_id = AppID::try_from(APP_ID).map_err(|err| err.to_string())?;
+    // The portal may not have noticed a new desktop entry yet, so errors are retried.
+    retry(
+        REGISTER_RETRY_FOR,
+        REGISTER_RETRY_DELAY,
+        REPLY_TIMEOUT,
+        async || {
+            ashpd::register_host_app_with_connection(connection.clone(), app_id.clone())
+                .await
+                .map_err(|err| format!("could not register clipaz with the desktop portal: {err}"))
+        },
+    )
+    .await
+}
+
+/// Repeats a failing `attempt` for up to `retry_for`, pausing `delay` in between.
+///
+/// An attempt that gets no answer within `reply_timeout` fails at once.
+async fn retry(
+    retry_for: Duration,
+    delay: Duration,
+    reply_timeout: Duration,
+    attempt: impl AsyncFn() -> Result<(), String>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + retry_for;
     loop {
-        let app_id = AppID::try_from(APP_ID).map_err(|err| err.to_string())?;
-        match ashpd::register_host_app_with_connection(connection.clone(), app_id).await {
-            Ok(()) => return Ok(()),
-            // The portal may not have noticed a new desktop entry yet.
-            Err(_) if Instant::now() < deadline => {
-                Timer::after(REGISTER_RETRY_DELAY).await;
+        match within(reply_timeout, attempt()).await {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(_)) if Instant::now() < deadline => {
+                Timer::after(delay).await;
             }
-            Err(err) => {
-                return Err(format!(
-                    "could not register clipaz with the desktop portal: {err}"
-                ));
-            }
+            Some(Err(err)) => return Err(err),
+            None => return Err(NOT_RESPONDING.to_string()),
         }
     }
 }
@@ -357,12 +484,23 @@ struct PortalSession {
     session: Session<GlobalShortcuts>,
     activated: Boxed<Activated>,
     changed: Boxed<ShortcutsChanged>,
+    /// Yields when the portal closes the session.
+    closed: Boxed<()>,
+    /// Yields when the portal process exits or is replaced.
+    owner_changed: Boxed<()>,
 }
 
 /// Opens the session and subscribes to its signals before anything is bound, so
-/// no early key press or change is missed.
+/// no early key press, change or close is missed.
 async fn open_session(connection: &zbus::Connection) -> Result<PortalSession, String> {
     let open = async {
+        let owner_changed = zbus::fdo::DBusProxy::new(connection)
+            .await?
+            .receive_name_owner_changed_with_args(&[(0, PORTAL_BUS_NAME)])
+            .await?
+            .map(|_| ())
+            .boxed();
+        let closed = receive_session_closed(connection).await?;
         let portal = GlobalShortcuts::with_connection(connection.clone()).await?;
         let session = portal.create_session(Default::default()).await?;
         let activated = portal.receive_activated().await?.boxed();
@@ -372,10 +510,33 @@ async fn open_session(connection: &zbus::Connection) -> Result<PortalSession, St
             session,
             activated,
             changed,
+            closed,
+            owner_changed,
         })
     };
     open.await
         .map_err(|err| format!("global shortcuts are not available: {err}"))
+}
+
+/// Subscribes to `Closed` for the sessions of this connection.
+///
+/// `ashpd`'s own stream borrows the session, so it cannot be stored beside it.
+async fn receive_session_closed(connection: &zbus::Connection) -> zbus::Result<Boxed<()>> {
+    // Session paths contain the caller's bus name, e.g. `:1.42` as `1_42`.
+    let owner = connection
+        .unique_name()
+        .map(|name| name.trim_start_matches(':').replace('.', "_"))
+        .unwrap_or_default();
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.portal.Session")
+        .member("Closed")
+        .path_namespace(format!("/org/freedesktop/portal/desktop/session/{owner}"))
+        .build()?;
+    let stream = zbus::MessageStream::for_match_rule(rule, connection, None).await?;
+    Ok(stream
+        .filter_map(|message| message.ok().map(|_| ()))
+        .boxed())
 }
 
 async fn bind_save_shortcut(
@@ -396,6 +557,26 @@ async fn bind_save_shortcut(
         .collect())
 }
 
+fn supports_configure(portal_version: u32) -> bool {
+    portal_version >= CONFIGURE_MIN_VERSION
+}
+
+/// Records the outcome of opening the shortcut settings; other states are unchanged.
+fn with_configure_error(status: LinuxHotkeyStatus, error: Option<String>) -> LinuxHotkeyStatus {
+    match status {
+        LinuxHotkeyStatus::Bound {
+            trigger,
+            can_configure,
+            ..
+        } => LinuxHotkeyStatus::Bound {
+            trigger,
+            can_configure,
+            configure_error: error,
+        },
+        other => other,
+    }
+}
+
 fn status_from_shortcuts(shortcuts: &[BoundShortcut], can_configure: bool) -> LinuxHotkeyStatus {
     match shortcuts.iter().find(|s| s.id == SAVE_CLIP_ID) {
         Some(shortcut) => {
@@ -403,6 +584,7 @@ fn status_from_shortcuts(shortcuts: &[BoundShortcut], can_configure: bool) -> Li
             LinuxHotkeyStatus::Bound {
                 trigger: (!trigger.is_empty()).then(|| trigger.to_string()),
                 can_configure,
+                configure_error: None,
             }
         }
         None => LinuxHotkeyStatus::Unavailable("the desktop did not allow the shortcut".into()),
@@ -454,6 +636,13 @@ fn desktop_entry(exe: &Path) -> Result<String, String> {
                 exe.display()
             )
         })?;
+    // The spec escapes `%` as `%%`, but GLib then looks for a program with that
+    // literal name and rejects the entry, so the portal could never accept it.
+    if exe.contains('%') {
+        return Err(format!(
+            "the program path contains \"%\", which the desktop portal cannot handle: {exe}"
+        ));
+    }
     Ok(format!(
         "[Desktop Entry]\n\
          Type=Application\n\
@@ -471,7 +660,7 @@ fn desktop_entry(exe: &Path) -> Result<String, String> {
 ///
 /// Two escaping levels apply: characters that are special inside a quoted
 /// argument get a backslash, and every backslash is then doubled because `Exec`
-/// is itself an escaped string value. `%` is doubled as it starts a field code.
+/// is itself an escaped string value. `%` never gets here, see [`desktop_entry`].
 fn quote_exec(path: &str) -> String {
     let mut quoted = String::with_capacity(path.len() + 2);
     quoted.push('"');
@@ -482,7 +671,6 @@ fn quote_exec(path: &str) -> String {
                 quoted.push_str(r"\\");
                 quoted.push(ch);
             }
-            '%' => quoted.push_str("%%"),
             _ => quoted.push(ch),
         }
     }
@@ -492,7 +680,7 @@ fn quote_exec(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
 
     use super::*;
 
@@ -518,14 +706,16 @@ mod tests {
         assert!(lines.contains(&r#"Exec="/opt/my apps/clipaz""#));
         assert!(lines.contains(&"StartupWMClass=clipaz"));
 
-        let special = desktop_entry(Path::new(r#"/a$b"c\d%e"#)).unwrap();
+        let special = desktop_entry(Path::new(r#"/a$b"c\d"#)).unwrap();
         assert!(
             special
                 .lines()
-                .any(|line| line == r#"Exec="/a\\$b\\"c\\\\d%%e""#),
+                .any(|line| line == r#"Exec="/a\\$b\\"c\\\\d""#),
             "unexpected entry: {special}"
         );
 
+        let percent = desktop_entry(Path::new("/a%b/clipaz")).unwrap_err();
+        assert!(percent.contains("contains \"%\""), "got: {percent}");
         assert!(desktop_entry(Path::new("target/clipaz")).is_err());
         assert!(desktop_entry(Path::new("/a\nExec=evil")).is_err());
     }
@@ -557,7 +747,7 @@ mod tests {
     #[test]
     fn start_registers_app_id_before_creating_session() {
         let calls = RefCell::new(Vec::new());
-        let result = future::block_on(start_shortcuts(
+        let result: Result<_, String> = future::block_on(start_shortcuts(
             async || {
                 calls.borrow_mut().push("register");
                 Ok(())
@@ -566,7 +756,7 @@ mod tests {
                 calls.borrow_mut().push("create");
                 Ok(7)
             },
-            async |session: &i32| {
+            async |session: &mut i32| {
                 assert_eq!(*session, 7);
                 calls.borrow_mut().push("bind");
                 Ok(vec![])
@@ -585,7 +775,7 @@ mod tests {
                 later_calls.set(later_calls.get() + 1);
                 Ok(())
             },
-            async |_: &()| {
+            async |_: &mut ()| {
                 later_calls.set(later_calls.get() + 1);
                 Ok(vec![])
             },
@@ -595,32 +785,160 @@ mod tests {
     }
 
     #[test]
-    fn start_binds_once_even_when_shortcut_was_bound_in_an_earlier_session() {
+    fn start_binds_even_when_shortcut_was_bound_in_an_earlier_session() {
         // The fake portal remembers the shortcut, but only binding activates it.
         let remembered = vec![shortcut(SAVE_CLIP_ID, "Meta+F9")];
-        let binds = Cell::new(0);
-        let (_, shortcuts) = future::block_on(start_shortcuts(
+        let bound = Cell::new(false);
+        let result: Result<_, String> = future::block_on(start_shortcuts(
             async || Ok(()),
             async || Ok(remembered.clone()),
-            async |stored: &Vec<BoundShortcut>| {
-                binds.set(binds.get() + 1);
+            async |stored: &mut Vec<BoundShortcut>| {
+                bound.set(true);
                 Ok(stored.clone())
             },
-        ))
-        .unwrap();
-        assert_eq!(binds.get(), 1);
-        assert_eq!(shortcuts, remembered);
+        ));
+        assert!(bound.get());
+        assert_eq!(result.unwrap().1, remembered);
     }
 
     #[test]
     fn start_reports_unavailable_when_bind_fails() {
-        let result = future::block_on(start_shortcuts(
-            async || Ok(()),
-            async || Ok(()),
-            async |_: &()| Err("declined".to_string()),
+        let (changed_tx, changed_rx) = mpsc::channel();
+        let watcher = PortalHotkeyWatcher::spawn_with(
+            move || {
+                let _ = changed_tx.send(());
+            },
+            async |_stop, _configure, _publish| {
+                start_shortcuts(
+                    async || Ok(()),
+                    async || Ok(()),
+                    async |_: &mut ()| Err("declined".to_string()),
+                )
+                .await
+                .map(|_| ())
+            },
+        );
+        changed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a failure must be published and repaint the window");
+        assert_eq!(
+            watcher.handle().status(),
+            LinuxHotkeyStatus::Unavailable("declined".to_string())
+        );
+    }
+
+    #[test]
+    fn stop_ends_a_watcher_whose_setup_never_completes() {
+        let watcher = PortalHotkeyWatcher::spawn_with(
+            || {},
+            async |stop, _configure, _publish| {
+                until_stopped(&stop, future::pending::<()>()).await;
+                Ok(())
+            },
+        );
+        let handle = watcher.handle();
+        // Stop on another thread, so a regression fails here instead of hanging.
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            watcher.stop();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stop() must end the watcher thread");
+        assert_eq!(handle.status(), LinuxHotkeyStatus::Binding);
+    }
+
+    #[test]
+    fn portal_restart_binds_again_but_failure_does_not() {
+        let (_stop_tx, stop_rx) = async_channel::bounded(1);
+        let runs = Cell::new(0);
+        let published = RefCell::new(Vec::new());
+        let result = future::block_on(rebind_after_restarts(
+            &stop_rx,
+            &|status| published.borrow_mut().push(status),
+            Duration::ZERO,
+            async || {
+                runs.set(runs.get() + 1);
+                match runs.get() {
+                    1 => Err(SessionEnd::PortalRestarted),
+                    _ => Err(SessionEnd::Failed("declined".to_string())),
+                }
+            },
         ));
-        // `PortalHotkeyWatcher` publishes this reason as `Unavailable`.
         assert_eq!(result, Err("declined".to_string()));
+        assert_eq!(runs.get(), 2);
+        assert_eq!(*published.borrow(), [LinuxHotkeyStatus::Binding]);
+    }
+
+    #[test]
+    fn session_end_tells_a_restart_from_a_closed_session() {
+        use futures_lite::stream;
+
+        let mut quiet = stream::pending().boxed();
+        let mut fired = stream::once(()).boxed();
+        assert_eq!(
+            future::block_on(session_end::<()>(&mut quiet, &mut fired)),
+            Err(SessionEnd::PortalRestarted)
+        );
+        let mut fired = stream::once(()).boxed();
+        assert!(matches!(
+            future::block_on(session_end::<()>(&mut fired, &mut quiet)),
+            Err(SessionEnd::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn retry_repeats_errors_until_the_deadline() {
+        const LONG: Duration = Duration::from_secs(60);
+        let calls = Cell::new(0);
+        let result = future::block_on(retry(LONG, Duration::ZERO, LONG, async || {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 {
+                Err("not yet".to_string())
+            } else {
+                Ok(())
+            }
+        }));
+        assert_eq!((result, calls.get()), (Ok(()), 3));
+
+        let result = future::block_on(retry(Duration::ZERO, Duration::ZERO, LONG, async || {
+            Err("still missing".to_string())
+        }));
+        assert_eq!(result, Err("still missing".to_string()));
+    }
+
+    #[test]
+    fn retry_gives_up_when_the_portal_never_replies() {
+        let result = future::block_on(retry(
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_millis(10),
+            async || future::pending().await,
+        ));
+        assert_eq!(result, Err(NOT_RESPONDING.to_string()));
+    }
+
+    #[test]
+    fn configure_is_supported_from_portal_version_2() {
+        assert!(!supports_configure(1));
+        assert!(supports_configure(2));
+        assert!(supports_configure(3));
+    }
+
+    #[test]
+    fn configure_error_is_shown_on_a_bound_hotkey_and_cleared() {
+        let bound = status_from_shortcuts(&[shortcut(SAVE_CLIP_ID, "Ctrl+F10")], true);
+        let failed = with_configure_error(bound.clone(), Some("no window".to_string()));
+        assert_eq!(
+            failed,
+            LinuxHotkeyStatus::Bound {
+                trigger: Some("Ctrl+F10".to_string()),
+                can_configure: true,
+                configure_error: Some("no window".to_string()),
+            }
+        );
+        assert_eq!(with_configure_error(failed, None), bound);
     }
 
     #[test]
@@ -631,6 +949,7 @@ mod tests {
             LinuxHotkeyStatus::Bound {
                 trigger: Some("Ctrl+F10".to_string()),
                 can_configure: true,
+                configure_error: None,
             }
         );
         assert_eq!(
@@ -638,6 +957,7 @@ mod tests {
             LinuxHotkeyStatus::Bound {
                 trigger: None,
                 can_configure: false,
+                configure_error: None,
             }
         );
         assert!(matches!(
