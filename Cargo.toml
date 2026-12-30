@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 dirs = "7"
+eframe = { version = "0.38", features = ["persistence"] }
+rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

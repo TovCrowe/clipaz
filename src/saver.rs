@@ -139,12 +139,20 @@ impl CommandRunner for ProcessCommandRunner {
         args: &[OsString],
         stdin_bytes: &[u8],
     ) -> Result<CommandOutput, io::Error> {
-        let child = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        // Place the save child in its own process group so terminal Ctrl+C (SIGINT)
+        // is delivered only to `clipaz`, allowing an in-progress save to finish cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        crate::hide_console_window(&mut cmd);
+        let child = cmd.spawn()?;
 
         let mut guard = ChildGuard::new(child);
         let mut stdin = guard.take_stdin()?;
@@ -1035,5 +1043,40 @@ mod tests {
 
         assert!(!output.is_success());
         assert_eq!(output.exit_code, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_runner_runs_child_in_isolated_process_group() {
+        let args = vec![
+            OsString::from("-c"),
+            OsString::from("ps -o pid=,pgid= -p $$ >&2"),
+        ];
+
+        let output = ProcessCommandRunner
+            .run(OsStr::new("/bin/sh"), &args, b"")
+            .expect("runner should execute ps");
+
+        assert!(output.is_success(), "stderr: {}", output.stderr);
+        let nums: Vec<u32> = output
+            .stderr
+            .split_whitespace()
+            .map(|token| token.parse::<u32>().expect("numeric pid/pgid"))
+            .collect();
+        assert_eq!(
+            nums.len(),
+            2,
+            "expected `<pid> <pgid>`, got: {}",
+            output.stderr
+        );
+        assert_eq!(
+            nums[0], nums[1],
+            "save child must lead its own process group so terminal Ctrl+C does not kill it"
+        );
+        assert_ne!(
+            nums[1],
+            std::process::id(),
+            "save child process group must differ from parent process"
+        );
     }
 }

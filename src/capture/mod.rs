@@ -81,6 +81,8 @@ impl ChildStream {
         #[cfg(unix)]
         cmd.process_group(0);
 
+        crate::hide_console_window(cmd);
+
         let mut child = cmd.spawn().map_err(|err| {
             ClipazError::CaptureStart(format!(
                 "failed to spawn '{}': {err}",
