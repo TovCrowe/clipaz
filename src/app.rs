@@ -29,6 +29,7 @@ pub struct App<S> {
     config: Config,
     buffer: Arc<Mutex<ClipBuffer>>,
     saver: S,
+    capturing: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     last_error: Arc<OnceLock<ClipazError>>,
     stop_handle: Option<StopHandle>,
@@ -39,6 +40,7 @@ impl<S> fmt::Debug for App<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("App")
             .field("config", &self.config)
+            .field("capturing", &self.is_capturing())
             .field("shutdown", &self.shutdown.load(Ordering::Acquire))
             .field("has_error", &self.last_error.get().is_some())
             .finish_non_exhaustive()
@@ -63,11 +65,13 @@ impl<S: ClipSaver> App<S> {
             config.max_buffer_bytes,
         )));
         let read_buf_size = READ_BUF_SIZE.min(config.max_buffer_bytes);
+        let capturing = Arc::new(AtomicBool::new(true));
         let shutdown = Arc::new(AtomicBool::new(false));
         let last_error = Arc::new(OnceLock::new());
         let stop_handle = backend.stop_handle();
 
         let reader_buffer = Arc::clone(&buffer);
+        let reader_capturing = Arc::clone(&capturing);
         let reader_shutdown = Arc::clone(&shutdown);
         let reader_error = Arc::clone(&last_error);
 
@@ -78,6 +82,7 @@ impl<S: ClipSaver> App<S> {
                     backend,
                     read_buf_size,
                     &reader_buffer,
+                    &reader_capturing,
                     &reader_shutdown,
                     &reader_error,
                 );
@@ -87,6 +92,7 @@ impl<S: ClipSaver> App<S> {
             config,
             buffer,
             saver,
+            capturing,
             shutdown,
             last_error,
             stop_handle,
@@ -125,6 +131,17 @@ impl<S> App<S> {
         }
     }
 
+    /// Returns `true` while the background capture reader thread is still running.
+    ///
+    /// Becomes `false` once the reader thread ends for any reason (EOF, error,
+    /// explicit shutdown, or unexpected panic). Because the reader thread pushes
+    /// any final chunk and records any error before clearing the capturing flag
+    /// with `Release` ordering, observing `false` here guarantees subsequent
+    /// reads of [`Self::stats`] and [`Self::last_error`] see final values.
+    pub fn is_capturing(&self) -> bool {
+        self.capturing.load(Ordering::Acquire)
+    }
+
     /// Returns the terminal capture error recorded by the reader thread, if any.
     pub fn last_error(&self) -> Option<&ClipazError> {
         self.last_error.get()
@@ -136,6 +153,7 @@ impl<S> App<S> {
     /// Safe to call multiple times; also invoked automatically on [`Drop`].
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        self.capturing.store(false, Ordering::Release);
         if let Some(stop) = self.stop_handle.take() {
             stop();
         }
@@ -151,13 +169,23 @@ impl<S> Drop for App<S> {
     }
 }
 
+struct CapturingGuard<'a>(&'a AtomicBool);
+
+impl Drop for CapturingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 fn run_reader_loop<B: CaptureBackend>(
     mut backend: B,
     read_buf_size: usize,
     buffer: &Mutex<ClipBuffer>,
+    capturing: &AtomicBool,
     shutdown: &AtomicBool,
     last_error: &OnceLock<ClipazError>,
 ) {
+    let _capturing_guard = CapturingGuard(capturing);
     let mut read_buf = vec![0u8; read_buf_size];
 
     while !shutdown.load(Ordering::Acquire) {
@@ -193,6 +221,9 @@ fn run_reader_loop<B: CaptureBackend>(
         }
     }
 
+    // Clear before `backend.stop()` so callers synchronized with backend shutdown
+    // immediately observe `is_capturing() == false` and any recorded `last_error`.
+    capturing.store(false, Ordering::Release);
     backend.stop();
 }
 
@@ -213,6 +244,7 @@ mod tests {
     enum BackendCmd {
         Chunk(Vec<u8>),
         Eof,
+        Error(ClipazError),
     }
 
     enum InterruptOutcome {
@@ -232,6 +264,7 @@ mod tests {
     struct ChannelBackend {
         state: Arc<(Mutex<ChannelState>, Condvar)>,
         read_entered: mpsc::Sender<usize>,
+        stop_tx: Option<mpsc::Sender<()>>,
         stopped: Arc<AtomicBool>,
         interrupted: Arc<AtomicBool>,
         timed_out: Arc<AtomicBool>,
@@ -241,6 +274,7 @@ mod tests {
     struct ChannelBackendHandle {
         state: Arc<(Mutex<ChannelState>, Condvar)>,
         read_entered_rx: mpsc::Receiver<usize>,
+        stop_rx: mpsc::Receiver<()>,
         stopped: Arc<AtomicBool>,
         interrupted: Arc<AtomicBool>,
         timed_out: Arc<AtomicBool>,
@@ -271,6 +305,7 @@ mod tests {
                 Condvar::new(),
             ));
             let (read_entered, read_entered_rx) = mpsc::channel();
+            let (stop_tx, stop_rx) = mpsc::channel();
             let stopped = Arc::new(AtomicBool::new(false));
             let interrupted = Arc::new(AtomicBool::new(false));
             let timed_out = Arc::new(AtomicBool::new(false));
@@ -279,6 +314,7 @@ mod tests {
             let backend = Self {
                 state: Arc::clone(&state),
                 read_entered,
+                stop_tx: Some(stop_tx),
                 stopped: Arc::clone(&stopped),
                 interrupted: Arc::clone(&interrupted),
                 timed_out: Arc::clone(&timed_out),
@@ -287,6 +323,7 @@ mod tests {
             let handle = ChannelBackendHandle {
                 state,
                 read_entered_rx,
+                stop_rx,
                 stopped,
                 interrupted,
                 timed_out,
@@ -320,6 +357,7 @@ mod tests {
                         Ok(len)
                     }
                     BackendCmd::Eof => Ok(0),
+                    BackendCmd::Error(err) => Err(err),
                 };
             }
 
@@ -336,6 +374,9 @@ mod tests {
 
         fn stop(&mut self) {
             self.stopped.store(true, Ordering::Release);
+            if let Some(tx) = self.stop_tx.take() {
+                let _ = tx.send(());
+            }
         }
 
         fn stop_handle(&self) -> Option<StopHandle> {
@@ -1126,6 +1167,111 @@ mod tests {
         );
 
         app.shutdown();
+    }
+
+    #[test]
+    fn is_capturing_turns_false_after_eof_and_after_error() {
+        // Case 1: clean EOF ends the reader thread.
+        let (backend, handle) = ChannelBackend::pair();
+        let mut app = App::start(test_config(), backend, RecordingSaver::ok_default()).unwrap();
+        assert_eq!(
+            handle
+                .read_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap(),
+            1
+        );
+        assert!(app.is_capturing());
+
+        handle.send(BackendCmd::Eof);
+        handle
+            .stop_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader thread should stop after EOF");
+        assert!(!app.is_capturing());
+        assert!(app.last_error().is_none());
+        app.shutdown();
+        assert!(!app.is_capturing());
+
+        // Case 2: backend error ends the reader thread and records last_error.
+        let (backend, handle) = ChannelBackend::pair();
+        let mut app = App::start(test_config(), backend, RecordingSaver::ok_default()).unwrap();
+        assert_eq!(
+            handle
+                .read_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap(),
+            1
+        );
+        assert!(app.is_capturing());
+
+        handle.send(BackendCmd::Error(ClipazError::CaptureStart(
+            "ddagrab lost desktop".to_string(),
+        )));
+        handle
+            .stop_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader thread should stop after error");
+        assert!(!app.is_capturing());
+        assert!(
+            matches!(app.last_error(), Some(ClipazError::CaptureStart(msg)) if msg.contains("ddagrab lost desktop")),
+            "expected recorded CaptureStart error, got {:?}",
+            app.last_error()
+        );
+        app.shutdown();
+        assert!(!app.is_capturing());
+
+        // Case 3: explicit shutdown turns is_capturing false.
+        let (backend, handle) = ChannelBackend::pair();
+        let mut app = App::start(test_config(), backend, RecordingSaver::ok_default()).unwrap();
+        assert_eq!(
+            handle
+                .read_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap(),
+            1
+        );
+        assert!(app.is_capturing());
+        app.shutdown();
+        assert!(!app.is_capturing());
+    }
+
+    #[test]
+    fn is_capturing_turns_false_after_reader_panic() {
+        struct PanickingBackend {
+            dropped_tx: Option<mpsc::Sender<()>>,
+        }
+
+        impl CaptureBackend for PanickingBackend {
+            fn read_chunk(&mut self, _buf: &mut [u8]) -> Result<usize, ClipazError> {
+                panic!("simulated backend panic");
+            }
+
+            fn stop(&mut self) {}
+        }
+
+        impl Drop for PanickingBackend {
+            fn drop(&mut self) {
+                if let Some(tx) = self.dropped_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let backend = PanickingBackend {
+            dropped_tx: Some(dropped_tx),
+        };
+        let mut app = App::start(test_config(), backend, RecordingSaver::ok_default()).unwrap();
+
+        // `CapturingGuard` drops before the `backend` parameter on unwind, so
+        // receiving on `dropped_rx` guarantees `capturing` is already `false`.
+        dropped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("panicking reader thread should unwind and drop backend");
+        assert!(!app.is_capturing());
+        app.shutdown();
+        assert!(!app.is_capturing());
     }
 
     #[test]
