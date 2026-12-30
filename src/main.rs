@@ -24,6 +24,18 @@ use eframe::egui;
 
 const RECONNECT_ON_CAPTURE_END: bool = cfg!(target_os = "windows");
 
+fn report_startup_error(msg: &str) {
+    eprintln!("Error: {msg}");
+    #[cfg(target_os = "windows")]
+    {
+        let _ = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title(WINDOW_TITLE)
+            .set_description(msg)
+            .show();
+    }
+}
+
 fn start_capture_app(settings: &Settings) -> Result<App<FfmpegSaver>, ClipazError> {
     let config = settings.to_config();
 
@@ -142,7 +154,7 @@ fn main() -> ExitCode {
     ) {
         Ok(handle) => handle,
         Err(err) => {
-            eprintln!("Error: failed to start capture engine: {err}");
+            report_startup_error(&format!("failed to start capture engine: {err}"));
             return ExitCode::FAILURE;
         }
     };
@@ -153,10 +165,25 @@ fn main() -> ExitCode {
     let signal_watcher = {
         use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1};
 
+        // Register conditional shutdown BEFORE `SignalWatcher` so a first SIGINT/SIGTERM
+        // triggers a clean window close (arming `close_requested`), and a second signal
+        // forces immediate process exit if shutdown is stuck.
+        for sig in [SIGINT, SIGTERM] {
+            if let Err(err) = signal_hook::flag::register_conditional_shutdown(
+                sig,
+                128 + sig,
+                Arc::clone(&close_requested),
+            ) {
+                report_startup_error(&format!("failed to register signal handlers: {err}"));
+                engine.shutdown_with_starting_timeout(STARTING_SHUTDOWN_TIMEOUT);
+                return ExitCode::FAILURE;
+            }
+        }
+
         let close_flag = Arc::clone(&close_requested);
         let signal_ctx = Arc::clone(&egui_ctx_slot);
         match SignalWatcher::spawn(&[SIGUSR1, SIGINT, SIGTERM], engine.sender(), move || {
-            close_flag.store(true, Ordering::Release);
+            close_flag.store(true, Ordering::SeqCst);
             if let Some(ctx) = signal_ctx.get() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 ctx.request_repaint();
@@ -164,7 +191,7 @@ fn main() -> ExitCode {
         }) {
             Ok(watcher) => watcher,
             Err(err) => {
-                eprintln!("Error: failed to register signal handlers: {err}");
+                report_startup_error(&format!("failed to register signal handlers: {err}"));
                 engine.shutdown_with_starting_timeout(STARTING_SHUTDOWN_TIMEOUT);
                 return ExitCode::FAILURE;
             }
@@ -193,13 +220,16 @@ fn main() -> ExitCode {
         }),
     );
 
+    // Arm forced exit for any subsequent SIGINT/SIGTERM while waiting for shutdown.
+    close_requested.store(true, Ordering::SeqCst);
+
     #[cfg(target_os = "linux")]
     signal_watcher.stop();
 
     engine.shutdown_with_starting_timeout(STARTING_SHUTDOWN_TIMEOUT);
 
     if let Err(err) = ui_result {
-        eprintln!("Error: {err}");
+        report_startup_error(&err.to_string());
         return ExitCode::FAILURE;
     }
 
@@ -211,6 +241,7 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
     use std::time::Duration;
 
     use clipaz::app::App;
@@ -272,6 +303,25 @@ mod tests {
             Some(SignalAction::CloseWindow)
         );
         assert_eq!(map_signal(signal_hook::consts::SIGCHLD), None);
+    }
+
+    #[test]
+    fn sigterm_invokes_close_callback() {
+        let (engine_tx, _engine_rx) = mpsc::channel();
+        let (closed_tx, closed_rx) = mpsc::channel();
+
+        let watcher = SignalWatcher::spawn(&[signal_hook::consts::SIGTERM], engine_tx, move || {
+            let _ = closed_tx.send(());
+        })
+        .expect("signal watcher should register SIGTERM");
+
+        // SAFETY: `SIGTERM` is registered with `signal_hook` above.
+        assert_eq!(unsafe { libc::raise(signal_hook::consts::SIGTERM) }, 0);
+        closed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("SIGTERM should invoke on_close callback");
+
+        watcher.stop();
     }
 
     #[test]
@@ -358,26 +408,46 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("reader should ingest chunk");
 
-        let watcher = SignalWatcher::spawn(&[signal_hook::consts::SIGUSR1], engine.sender(), || {})
+        // Observe commands emitted by SignalWatcher before forwarding them to the engine,
+        // proving the watcher queues a second Save while the first save is still blocked.
+        let (sig_tx, sig_rx) = mpsc::channel();
+        let (queued_tx, queued_rx) = mpsc::channel();
+        let engine_tx = engine.sender();
+        let forwarder = thread::spawn(move || {
+            while let Ok(cmd) = sig_rx.recv() {
+                let _ = engine_tx.send(cmd);
+                let _ = queued_tx.send(());
+            }
+        });
+
+        let watcher = SignalWatcher::spawn(&[signal_hook::consts::SIGUSR1], sig_tx, || {})
             .expect("signal watcher should register SIGUSR1");
 
         // First SIGUSR1 must enter save_clip() via SignalWatcher -> Command::Save -> Engine.
         // SAFETY: `SIGUSR1` is registered with `signal_hook` above.
         assert_eq!(unsafe { libc::raise(signal_hook::consts::SIGUSR1) }, 0);
+        queued_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first SIGUSR1 should be dispatched by SignalWatcher");
         first_entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("first SIGUSR1 should trigger save_clip()");
 
-        // While the first save is blocked on the engine thread, a second SIGUSR1 must not
-        // block the signal watcher and must be queued for execution once the first finishes.
+        // While the first save is still blocked on the engine thread, a second SIGUSR1 must
+        // be dispatched by SignalWatcher BEFORE releasing the first save.
         // SAFETY: `SIGUSR1` is still registered with `signal_hook`.
         assert_eq!(unsafe { libc::raise(signal_hook::consts::SIGUSR1) }, 0);
+        queued_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second SIGUSR1 must be queued without waiting for the first save");
+
         first_release_tx.send(()).unwrap();
         second_done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("second SIGUSR1 should trigger follow-up save_clip()");
 
         watcher.stop();
+        forwarder.join().unwrap();
         engine.shutdown();
 
         assert_eq!(saver.save_calls.load(Ordering::Acquire), 2);

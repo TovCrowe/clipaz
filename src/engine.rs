@@ -1,5 +1,7 @@
+use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -446,6 +448,7 @@ pub struct EngineHandle {
     tx: mpsc::Sender<Command>,
     status: Arc<Mutex<Status>>,
     finished: Arc<(Mutex<bool>, Condvar)>,
+    quit_requested: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -474,19 +477,22 @@ impl EngineHandle {
         let status = engine.shared_status();
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let finished_in_thread = Arc::clone(&finished);
+        let quit_requested = Arc::new(AtomicBool::new(false));
+        let quit_in_thread = Arc::clone(&quit_requested);
         let (tx, rx) = mpsc::channel();
 
         let thread = thread::Builder::new()
             .name("clipaz-engine".to_string())
             .spawn(move || {
                 let _guard = FinishedGuard(finished_in_thread);
-                run_engine_loop(engine, rx);
+                run_engine_loop(engine, rx, &quit_in_thread);
             })?;
 
         Ok(Self {
             tx,
             status,
             finished,
+            quit_requested,
             thread: Some(thread),
         })
     }
@@ -523,6 +529,7 @@ impl EngineHandle {
     ///
     /// Safe to call multiple times; also invoked automatically on [`Drop`].
     pub fn shutdown(&mut self) {
+        self.quit_requested.store(true, Ordering::Release);
         let _ = self.tx.send(Command::Quit);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -537,17 +544,12 @@ impl EngineHandle {
     /// gave up while capture was still `Starting` (detaching the blocked thread so
     /// [`Drop`] will not hang).
     pub fn shutdown_with_starting_timeout(&mut self, starting_timeout: Duration) -> bool {
+        self.quit_requested.store(true, Ordering::Release);
         let _ = self.tx.send(Command::Quit);
-        if self.thread.is_none() {
-            return true;
-        }
 
         let (lock, cvar) = &*self.finished;
-        if *lock.lock().unwrap_or_else(PoisonError::into_inner) {
-            if let Some(handle) = self.thread.take() {
-                let _ = handle.join();
-            }
-            return true;
+        if self.thread.is_none() {
+            return *lock.lock().unwrap_or_else(PoisonError::into_inner);
         }
 
         let mut starting_since: Option<Instant> = None;
@@ -558,10 +560,16 @@ impl EngineHandle {
                 matches!(guard.state, State::Starting)
             };
 
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if *guard {
+                break;
+            }
+
             let wait_step = if is_starting {
                 let since = *starting_since.get_or_insert_with(Instant::now);
                 let elapsed = Instant::now().saturating_duration_since(since);
                 if elapsed >= starting_timeout {
+                    drop(guard);
                     // Detach the blocked thread so `Drop` will not block forever.
                     let _ = self.thread.take();
                     return false;
@@ -574,10 +582,6 @@ impl EngineHandle {
                 SHUTDOWN_POLL_SLICE
             };
 
-            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            if *guard {
-                break;
-            }
             let (guard, _) = cvar
                 .wait_timeout(guard, wait_step)
                 .unwrap_or_else(PoisonError::into_inner);
@@ -599,13 +603,30 @@ impl Drop for EngineHandle {
     }
 }
 
-fn run_engine_loop<S, F, E>(engine: Engine<S, F, E>, rx: mpsc::Receiver<Command>)
-where
+fn run_engine_loop<S, F, E>(
+    engine: Engine<S, F, E>,
+    rx: mpsc::Receiver<Command>,
+    quit_requested: &AtomicBool,
+) where
     S: ClipSaver,
     F: FnMut(&Settings) -> Result<App<S>, ClipazError>,
     E: FnMut(Event),
 {
-    run_engine_loop_with(engine, rx, TICK_INTERVAL, Instant::now);
+    run_engine_loop_with(engine, rx, TICK_INTERVAL, Instant::now, quit_requested);
+}
+
+fn start_is_superseded(pending: &VecDeque<Command>, quit_requested: &AtomicBool) -> bool {
+    if quit_requested.load(Ordering::Acquire) {
+        return true;
+    }
+    for queued in pending {
+        match queued {
+            Command::Start(_) | Command::Stop => return true,
+            Command::Save => return false,
+            Command::Quit => {}
+        }
+    }
+    false
 }
 
 fn run_engine_loop_with<S, F, E, C>(
@@ -613,6 +634,7 @@ fn run_engine_loop_with<S, F, E, C>(
     rx: mpsc::Receiver<Command>,
     tick_interval: Duration,
     mut now: C,
+    quit_requested: &AtomicBool,
 ) where
     S: ClipSaver,
     F: FnMut(&Settings) -> Result<App<S>, ClipazError>,
@@ -620,30 +642,46 @@ fn run_engine_loop_with<S, F, E, C>(
     C: FnMut() -> Instant,
 {
     let mut last_tick = now();
+    let mut pending: VecDeque<Command> = VecDeque::new();
 
     while !engine.is_quit() {
-        let elapsed = now().saturating_duration_since(last_tick);
-        let timeout = tick_interval.saturating_sub(elapsed);
-
-        match rx.recv_timeout(timeout) {
-            Ok(cmd) => {
-                engine.handle(cmd);
-                if !engine.is_quit() {
-                    let after_cmd = now();
-                    if after_cmd.saturating_duration_since(last_tick) >= tick_interval {
-                        engine.tick(after_cmd);
-                        last_tick = after_cmd;
-                    }
+        let next_cmd = if let Some(cmd) = pending.pop_front() {
+            Some(cmd)
+        } else {
+            let elapsed = now().saturating_duration_since(last_tick);
+            let timeout = tick_interval.saturating_sub(elapsed);
+            match rx.recv_timeout(timeout) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let tick_now = now();
+                    engine.tick(tick_now);
+                    last_tick = tick_now;
+                    None
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    engine.handle(Command::Quit);
+                    break;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let tick_now = now();
-                engine.tick(tick_now);
-                last_tick = tick_now;
+        };
+
+        if let Some(cmd) = next_cmd {
+            if matches!(cmd, Command::Start(_)) {
+                while let Ok(queued) = rx.try_recv() {
+                    pending.push_back(queued);
+                }
+                if start_is_superseded(&pending, quit_requested) {
+                    continue;
+                }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                engine.handle(Command::Quit);
-                break;
+
+            engine.handle(cmd);
+            if !engine.is_quit() {
+                let after_cmd = now();
+                if after_cmd.saturating_duration_since(last_tick) >= tick_interval {
+                    engine.tick(after_cmd);
+                    last_tick = after_cmd;
+                }
             }
         }
     }
@@ -1780,9 +1818,14 @@ mod tests {
         tx.send(Command::Start(test_settings())).unwrap();
         tx.send(Command::Quit).unwrap();
 
-        run_engine_loop_with(engine, rx, TICK_INTERVAL, move || {
-            *clock_in_loop.lock().unwrap()
-        });
+        let quit_requested = AtomicBool::new(false);
+        run_engine_loop_with(
+            engine,
+            rx,
+            TICK_INTERVAL,
+            move || *clock_in_loop.lock().unwrap(),
+            &quit_requested,
+        );
 
         let states = recorded_states.lock().unwrap();
         assert!(
@@ -1818,6 +1861,10 @@ mod tests {
         assert!(
             !exited_cleanly,
             "shutdown must give up when engine remains stuck in Starting"
+        );
+        assert!(
+            !engine_handle.shutdown_with_starting_timeout(Duration::from_millis(10)),
+            "repeated shutdown call while still stuck must still return false"
         );
 
         // Dropping the handle after giving up must not block on the detached thread.
@@ -1930,5 +1977,115 @@ mod tests {
         assert!(exited_cleanly);
         assert!(saver.completed.load(Ordering::Acquire));
         assert!(backend_handle.is_stopped());
+    }
+
+    #[test]
+    fn shutdown_skips_queued_start_behind_blocked_start() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let start_calls = Arc::new(AtomicUsize::new(0));
+        let start_calls_cb = Arc::clone(&start_calls);
+
+        let mut engine_handle = EngineHandle::spawn(
+            move |_settings: &Settings| -> Result<App<SharedSaver>, ClipazError> {
+                let call = start_calls_cb.fetch_add(1, Ordering::AcqRel) + 1;
+                if call == 1 {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                Err(ClipazError::CaptureStart("canceled".to_string()))
+            },
+            |_ev| {},
+            false,
+        )
+        .expect("engine thread should spawn");
+
+        // First Start blocks (e.g. open Linux screen picker).
+        assert!(engine_handle.send(Command::Start(test_settings())));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first start_app should be entered");
+
+        // User clicks Apply (queueing a second Start), then closes the window while
+        // the first Start is still blocked.
+        let mut updated = test_settings();
+        updated.fps = 30;
+        assert!(engine_handle.send(Command::Start(updated)));
+
+        let finished = Arc::clone(&engine_handle.finished);
+        assert!(
+            !engine_handle.shutdown_with_starting_timeout(Duration::from_millis(40)),
+            "shutdown should arm quit_requested and queue Quit before timing out"
+        );
+
+        // Now release the first blocked start_app and wait for the engine thread to exit.
+        release_tx.send(()).unwrap();
+        let (lock, cvar) = &*finished;
+        let (done, _) = cvar
+            .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(2), |done| !*done)
+            .unwrap();
+        assert!(
+            *done,
+            "engine thread should exit once first start_app unblocks"
+        );
+
+        assert_eq!(
+            start_calls.load(Ordering::Acquire),
+            1,
+            "queued Start must be skipped once shutdown has been requested"
+        );
+    }
+
+    #[test]
+    fn queued_start_is_superseded_by_newer_start_or_stop() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let seen_fps = Arc::new(Mutex::new(Vec::new()));
+        let seen_fps_cb = Arc::clone(&seen_fps);
+        let (third_done_tx, third_done_rx) = mpsc::channel();
+
+        let mut engine_handle = EngineHandle::spawn(
+            move |settings: &Settings| -> Result<App<SharedSaver>, ClipazError> {
+                seen_fps_cb.lock().unwrap().push(settings.fps);
+                if settings.fps == 60 {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                } else if settings.fps == 120 {
+                    let _ = third_done_tx.send(());
+                }
+                Err(ClipazError::CaptureStart("stub".to_string()))
+            },
+            |_ev| {},
+            false,
+        )
+        .expect("engine thread should spawn");
+
+        let mut s1 = test_settings();
+        s1.fps = 60;
+        let mut s2 = test_settings();
+        s2.fps = 30;
+        let mut s3 = test_settings();
+        s3.fps = 120;
+
+        assert!(engine_handle.send(Command::Start(s1)));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first Start should be entered");
+
+        // Queue stale s2 followed by newer s3 while s1 is still blocked.
+        assert!(engine_handle.send(Command::Start(s2)));
+        assert!(engine_handle.send(Command::Start(s3)));
+        release_tx.send(()).unwrap();
+
+        third_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("latest Start should execute");
+        engine_handle.shutdown();
+
+        assert_eq!(
+            *seen_fps.lock().unwrap(),
+            vec![60, 120],
+            "stale queued Start(30) should be skipped in favor of newer Start(120)"
+        );
     }
 }

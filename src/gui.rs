@@ -44,17 +44,17 @@ pub fn save_settings(storage: &mut dyn eframe::Storage, settings: &Settings) {
 
 /// Builds the default [`eframe::NativeOptions`] for the `clipaz` window.
 pub fn native_options() -> eframe::NativeOptions {
-    let initial_height = if SHOW_WINDOWS_CAPTURE_FIELDS {
-        300.0
+    let (initial_height, min_height) = if SHOW_WINDOWS_CAPTURE_FIELDS {
+        (330.0, 310.0)
     } else {
-        245.0
+        (270.0, 260.0)
     };
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
             .with_app_id(WINDOW_TITLE)
             .with_inner_size([390.0, initial_height])
-            .with_min_inner_size([340.0, 210.0]),
+            .with_min_inner_size([340.0, min_height]),
         persist_window: true,
         run_and_return: true,
         ..eframe::NativeOptions::default()
@@ -150,7 +150,13 @@ impl ClipazGui {
                     .on_hover_text(path.display().to_string());
             }
             Some(Err(err)) => {
-                ui.add(egui::Label::new(egui::RichText::new(err).color(COLOR_FAILED)).wrap());
+                let preview = truncate_error_preview(err);
+                let response = ui.add(
+                    egui::Label::new(egui::RichText::new(&preview).color(COLOR_FAILED)).wrap(),
+                );
+                if preview != err.trim() {
+                    response.on_hover_text(err);
+                }
             }
             None => {
                 ui.label("");
@@ -212,7 +218,7 @@ impl ClipazGui {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui.button("Change…").clicked() {
-                let mut dialog = rfd::FileDialog::new();
+                let mut dialog = rfd::FileDialog::new().set_parent(&*frame);
                 if self.draft_settings.output_dir.is_dir() {
                     dialog = dialog.set_directory(&self.draft_settings.output_dir);
                 }
@@ -222,7 +228,7 @@ impl ClipazGui {
             }
 
             if ui.button("Open").clicked() {
-                open_folder(self.draft_settings.output_dir.clone());
+                open_folder(self.applied_settings.output_dir.clone());
             }
 
             let has_changes = self.draft_settings != self.applied_settings;
@@ -256,12 +262,16 @@ impl eframe::App for ClipazGui {
         let status = self.current_status();
 
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-            self.render_header(ui, &status);
-            ui.add_space(4.0);
-            self.render_save_section(ui, &status);
-            ui.separator();
-            self.render_settings(ui, frame);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    self.render_header(ui, &status);
+                    ui.add_space(4.0);
+                    self.render_save_section(ui, &status);
+                    ui.separator();
+                    self.render_settings(ui, frame);
+                });
         });
     }
 
@@ -318,6 +328,47 @@ fn format_saved_clip(path: &Path) -> String {
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| path.display().to_string());
     format!("Saved {display}")
+}
+
+fn truncate_error_preview(err: &str) -> String {
+    const MAX_PREVIEW_LINES: usize = 2;
+    const MAX_PREVIEW_CHARS: usize = 180;
+
+    let trimmed = err.trim();
+    let mut out = String::new();
+    let mut char_count = 0usize;
+    let mut truncated = false;
+
+    for (idx, line) in trimmed.lines().enumerate() {
+        if idx >= MAX_PREVIEW_LINES {
+            truncated = true;
+            break;
+        }
+        if idx > 0 {
+            if char_count >= MAX_PREVIEW_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push('\n');
+            char_count += 1;
+        }
+        for ch in line.chars() {
+            if char_count >= MAX_PREVIEW_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            char_count += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    if truncated {
+        out.push('…');
+    }
+    out
 }
 
 /// Opens `dir` in the platform file manager on a detached thread so the UI
@@ -426,5 +477,20 @@ mod tests {
         // Corrupt / unreadable data falls back cleanly to defaults.
         storage.set_string(SETTINGS_STORAGE_KEY, "(((not valid ron".to_string());
         assert_eq!(load_settings(Some(&storage)), defaults);
+    }
+
+    #[test]
+    fn truncate_error_preview_bounds_long_and_multiline_errors() {
+        assert_eq!(truncate_error_preview("  short error  "), "short error");
+        assert_eq!(truncate_error_preview("line 1\nline 2"), "line 1\nline 2");
+        assert_eq!(
+            truncate_error_preview("line 1\nline 2\nline 3\nline 4"),
+            "line 1\nline 2…"
+        );
+
+        let long_unicode = "é".repeat(300);
+        let preview = truncate_error_preview(&long_unicode);
+        assert!(preview.ends_with('…'));
+        assert!(preview.chars().count() <= 181);
     }
 }
