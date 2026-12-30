@@ -7,6 +7,8 @@ pub mod error;
 pub mod gui;
 #[cfg(target_os = "windows")]
 pub mod hotkey;
+#[cfg(target_os = "linux")]
+pub mod hotkey_linux;
 pub mod saver;
 pub mod settings;
 

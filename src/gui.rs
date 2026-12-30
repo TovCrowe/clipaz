@@ -10,6 +10,8 @@ use eframe::egui;
 use crate::engine::{Command, State, Status};
 #[cfg(target_os = "windows")]
 use crate::hotkey::HotkeyController;
+#[cfg(target_os = "linux")]
+use crate::hotkey_linux::{HotkeyHandle, LinuxHotkeyStatus};
 use crate::settings::{
     BITRATE_MBPS_RANGE, DURATION_SECS_RANGE, FPS_RANGE, MONITOR_RANGE, Settings,
 };
@@ -46,17 +48,12 @@ pub fn save_settings(storage: &mut dyn eframe::Storage, settings: &Settings) {
 
 /// Builds the default [`eframe::NativeOptions`] for the `clipaz` window.
 pub fn native_options() -> eframe::NativeOptions {
-    let (initial_height, min_height) = if SHOW_WINDOWS_CAPTURE_FIELDS {
-        (330.0, 310.0)
-    } else {
-        (270.0, 260.0)
-    };
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
             .with_app_id(WINDOW_TITLE)
-            .with_inner_size([390.0, initial_height])
-            .with_min_inner_size([340.0, min_height]),
+            .with_inner_size([390.0, 330.0])
+            .with_min_inner_size([340.0, 310.0]),
         persist_window: true,
         run_and_return: true,
         ..eframe::NativeOptions::default()
@@ -77,6 +74,8 @@ pub struct ClipazGui {
     #[cfg(target_os = "windows")]
     hotkey_controller: Option<HotkeyController>,
     hotkey_error: Option<String>,
+    #[cfg(target_os = "linux")]
+    portal_hotkey: HotkeyHandle,
 }
 
 impl ClipazGui {
@@ -88,6 +87,7 @@ impl ClipazGui {
         engine_tx: mpsc::Sender<Command>,
         shared_status: Arc<Mutex<Status>>,
         close_requested: Arc<AtomicBool>,
+        #[cfg(target_os = "linux")] portal_hotkey: HotkeyHandle,
     ) -> Self {
         let settings = load_settings(cc.storage);
         #[cfg(target_os = "windows")]
@@ -115,6 +115,8 @@ impl ClipazGui {
             #[cfg(target_os = "windows")]
             hotkey_controller,
             hotkey_error,
+            #[cfg(target_os = "linux")]
+            portal_hotkey,
         }
     }
 
@@ -219,6 +221,47 @@ impl ClipazGui {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn render_portal_hotkey(&self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Hotkey");
+            match self.portal_hotkey.status() {
+                LinuxHotkeyStatus::Binding => {
+                    ui.label(egui::RichText::new("Waiting for the desktop…").weak());
+                }
+                LinuxHotkeyStatus::Bound {
+                    trigger,
+                    can_configure,
+                    configure_error,
+                } => {
+                    ui.label(trigger.as_deref().unwrap_or("Not set"));
+                    if can_configure {
+                        if ui.button("Configure…").clicked() {
+                            self.portal_hotkey.request_configure();
+                        }
+                    } else {
+                        ui.label(egui::RichText::new("(change it in System Settings)").weak());
+                    }
+                    if let Some(err) = configure_error {
+                        ui.label(
+                            egui::RichText::new("Could not open shortcut settings")
+                                .color(COLOR_FAILED),
+                        )
+                        .on_hover_text(err);
+                    }
+                }
+                LinuxHotkeyStatus::Unavailable(reason) => {
+                    ui.label(
+                        egui::RichText::new("Unavailable, use: pkill -USR1 clipaz")
+                            .color(COLOR_PENDING),
+                    )
+                    .on_hover_text(reason);
+                }
+            }
+        });
+    }
+
     fn render_settings(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         egui::Grid::new("clipaz_settings_grid")
             .num_columns(4)
@@ -273,6 +316,9 @@ impl ClipazGui {
                 }
             });
         }
+
+        #[cfg(target_os = "linux")]
+        self.render_portal_hotkey(ui);
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
