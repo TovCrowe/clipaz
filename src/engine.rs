@@ -77,7 +77,6 @@ pub enum Event {
 }
 
 struct ReconnectState {
-    settings: Settings,
     retry_since: Instant,
     /// `true` when `Engine::app` holds the new retry capture attempt; `false` while
     /// `Engine::app` still holds the previous stopped capture (whose buffer stays
@@ -245,8 +244,10 @@ where
         let Some(app) = self.app.as_ref() else {
             return;
         };
-        let bytes = app.stats().total_bytes;
+        // Read `is_capturing()` (Acquire) before `stats()` so that observing
+        // `false` guarantees the final chunk pushed before reader exit is visible.
         let capturing = app.is_capturing();
+        let bytes = app.stats().total_bytes;
 
         if bytes > 0 {
             if capturing {
@@ -270,8 +271,10 @@ where
         let Some(app) = self.app.as_ref() else {
             return;
         };
-        let bytes = app.stats().total_bytes;
+        // Read `is_capturing()` (Acquire) before `stats()` so final buffered bytes
+        // are never understated if the reader thread exits concurrently.
         let capturing = app.is_capturing();
+        let bytes = app.stats().total_bytes;
 
         if capturing {
             if self.status.buffered_bytes != bytes {
@@ -291,45 +294,43 @@ where
             .as_ref()
             .is_some_and(|state| state.attempt_active);
 
-        if attempt_active {
-            if let Some(app) = self.app.as_ref() {
-                let bytes = app.stats().total_bytes;
-                let capturing = app.is_capturing();
+        if attempt_active && let Some(app) = self.app.as_ref() {
+            // Read `is_capturing()` (Acquire) before `stats()` so any bytes
+            // written just before a retry exits are preserved.
+            let capturing = app.is_capturing();
+            let bytes = app.stats().total_bytes;
 
-                if bytes > 0 {
-                    if capturing {
-                        self.reconnect = None;
-                        self.set_state_and_bytes(State::Recording, bytes);
-                    } else {
-                        let reason = capture_end_reason(app);
-                        if let Some(app) = self.app.as_mut() {
-                            app.shutdown();
-                        }
-                        if let Some(state) = self.reconnect.as_mut() {
-                            state.attempt_active = false;
-                            state.retry_since = now;
-                        }
-                        self.set_state_and_bytes(State::Reconnecting(reason), bytes);
-                    }
-                    return;
-                }
-
+            if bytes > 0 {
                 if capturing {
-                    return;
+                    self.reconnect = None;
+                    self.set_state_and_bytes(State::Recording, bytes);
+                } else {
+                    let reason = capture_end_reason(app);
+                    if let Some(app) = self.app.as_mut() {
+                        app.shutdown();
+                    }
+                    if let Some(state) = self.reconnect.as_mut() {
+                        state.attempt_active = false;
+                        state.retry_since = now;
+                    }
+                    self.set_state_and_bytes(State::Reconnecting(reason), bytes);
                 }
+                return;
+            }
 
-                // Retry exited before producing any bytes; clean it up and keep reconnecting.
-                let reason = capture_end_reason(app);
-                if let Some(mut app) = self.app.take() {
-                    app.shutdown();
-                }
-                if let Some(state) = self.reconnect.as_mut() {
-                    state.attempt_active = false;
-                }
-                self.set_state_and_bytes(State::Reconnecting(reason), 0);
-            } else if let Some(state) = self.reconnect.as_mut() {
+            if capturing {
+                return;
+            }
+
+            // Retry exited before producing any bytes; clean it up and keep reconnecting.
+            let reason = capture_end_reason(app);
+            if let Some(mut app) = self.app.take() {
+                app.shutdown();
+            }
+            if let Some(state) = self.reconnect.as_mut() {
                 state.attempt_active = false;
             }
+            self.set_state_and_bytes(State::Reconnecting(reason), 0);
         }
 
         let due = self.reconnect.as_ref().is_some_and(|state| {
@@ -339,7 +340,7 @@ where
             return;
         }
 
-        let Some(settings) = self.reconnect.as_ref().map(|state| state.settings.clone()) else {
+        let Some(settings) = self.active_settings.clone() else {
             return;
         };
 
@@ -375,11 +376,8 @@ where
             app.shutdown();
         }
 
-        if self.reconnect_enabled
-            && let Some(settings) = self.active_settings.clone()
-        {
+        if self.reconnect_enabled && self.active_settings.is_some() {
             self.reconnect = Some(ReconnectState {
-                settings,
                 retry_since: now,
                 attempt_active: false,
             });
@@ -513,31 +511,45 @@ impl Drop for EngineHandle {
     }
 }
 
-fn run_engine_loop<S, F, E>(mut engine: Engine<S, F, E>, rx: mpsc::Receiver<Command>)
+fn run_engine_loop<S, F, E>(engine: Engine<S, F, E>, rx: mpsc::Receiver<Command>)
 where
     S: ClipSaver,
     F: FnMut(&Settings) -> Result<App<S>, ClipazError>,
     E: FnMut(Event),
 {
-    let mut last_tick = Instant::now();
+    run_engine_loop_with(engine, rx, TICK_INTERVAL, Instant::now);
+}
+
+fn run_engine_loop_with<S, F, E, C>(
+    mut engine: Engine<S, F, E>,
+    rx: mpsc::Receiver<Command>,
+    tick_interval: Duration,
+    mut now: C,
+) where
+    S: ClipSaver,
+    F: FnMut(&Settings) -> Result<App<S>, ClipazError>,
+    E: FnMut(Event),
+    C: FnMut() -> Instant,
+{
+    let mut last_tick = now();
 
     while !engine.is_quit() {
-        let elapsed = Instant::now().saturating_duration_since(last_tick);
-        let timeout = TICK_INTERVAL.saturating_sub(elapsed);
+        let elapsed = now().saturating_duration_since(last_tick);
+        let timeout = tick_interval.saturating_sub(elapsed);
 
         match rx.recv_timeout(timeout) {
             Ok(cmd) => {
                 engine.handle(cmd);
                 if !engine.is_quit() {
-                    let after_cmd = Instant::now();
-                    if after_cmd.saturating_duration_since(last_tick) >= TICK_INTERVAL {
+                    let after_cmd = now();
+                    if after_cmd.saturating_duration_since(last_tick) >= tick_interval {
                         engine.tick(after_cmd);
                         last_tick = after_cmd;
                     }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let tick_now = Instant::now();
+                let tick_now = now();
                 engine.tick(tick_now);
                 last_tick = tick_now;
             }
@@ -1010,7 +1022,18 @@ mod tests {
             "expected State::Failed when reconnect is off, got {:?}",
             engine.status().state
         );
+        assert_eq!(engine.status().buffered_bytes, b"wayland-frame".len());
         assert_eq!(harness.take_events(), vec![Event::Changed]);
+
+        // Buffered bytes remain saveable while Failed, and Save does not alter state.
+        engine.handle(Command::Save);
+        assert!(matches!(engine.status().state, State::Failed(_)));
+        assert_eq!(
+            engine.status().last_save,
+            Some(Ok(PathBuf::from("test_clips/clip_saved.mp4")))
+        );
+        assert_eq!(harness.saver.calls(), vec![b"wayland-frame".to_vec()]);
+        assert_eq!(harness.take_events(), vec![Event::Saved]);
 
         // Must never retry.
         engine.tick(t0 + Duration::from_secs(10));
@@ -1468,6 +1491,215 @@ mod tests {
         assert_eq!(
             final_status.last_save,
             Some(Ok(PathBuf::from("test_clips/clip_finished.mp4")))
+        );
+    }
+
+    #[test]
+    fn starting_capture_delivering_bytes_then_dying_before_tick_reconnects() {
+        let (b1, h1) = ControlledBackend::pair();
+        let (b2, h2) = ControlledBackend::pair();
+        let (harness, mut engine) =
+            TestHarness::new(vec![StartPlan::Live(b1), StartPlan::Live(b2)], true);
+        let t0 = Instant::now();
+
+        engine.handle(Command::Start(test_settings()));
+        h1.wait_read(1);
+        // Deliver bytes and fail before any tick observes Recording.
+        h1.push_chunk(b"brief-bytes", 2);
+        h1.end_with_error(ClipazError::CaptureStart("screen flickered".to_string()));
+        harness.take_events();
+
+        engine.tick(t0);
+        assert!(
+            matches!(&engine.status().state, State::Reconnecting(r) if r.contains("screen flickered")),
+            "expected Reconnecting when bytes arrived before death, got {:?}",
+            engine.status().state
+        );
+        assert_eq!(engine.status().buffered_bytes, b"brief-bytes".len());
+        assert_eq!(harness.take_events(), vec![Event::Changed]);
+
+        // Preserved bytes can still be saved before the first retry.
+        engine.handle(Command::Save);
+        assert_eq!(harness.saver.calls(), vec![b"brief-bytes".to_vec()]);
+        assert_eq!(harness.take_events(), vec![Event::Saved]);
+
+        // Next retry happens at exactly 2 seconds, not before.
+        engine.tick(t0 + Duration::from_millis(1_999));
+        assert_eq!(harness.start_count(), 1);
+        engine.tick(t0 + Duration::from_secs(2));
+        h2.wait_read(1);
+        assert_eq!(harness.start_count(), 2);
+        assert_eq!(engine.status().buffered_bytes, 0);
+
+        engine.handle(Command::Quit);
+    }
+
+    #[test]
+    fn reconnecting_retry_delivering_bytes_then_dying_before_tick_preserves_buffer() {
+        let (b1, h1) = ControlledBackend::pair();
+        let (b2, h2) = ControlledBackend::pair();
+        let (b3, h3) = ControlledBackend::pair();
+        let (harness, mut engine) = TestHarness::new(
+            vec![
+                StartPlan::Live(b1),
+                StartPlan::Live(b2),
+                StartPlan::Live(b3),
+            ],
+            true,
+        );
+        let t0 = Instant::now();
+
+        engine.handle(Command::Start(test_settings()));
+        h1.wait_read(1);
+        h1.push_chunk(b"initial", 2);
+        engine.tick(t0);
+        assert_eq!(engine.status().state, State::Recording);
+
+        h1.end_with_error(ClipazError::CaptureStart("lost-1".to_string()));
+        let t_lost = t0 + Duration::from_millis(500);
+        engine.tick(t_lost);
+        assert!(matches!(engine.status().state, State::Reconnecting(_)));
+
+        // Retry #1 starts at +2s, delivers bytes, and dies before the next tick.
+        let t_retry1 = t_lost + Duration::from_secs(2);
+        engine.tick(t_retry1);
+        h2.wait_read(1);
+        h2.push_chunk(b"retry-bytes", 2);
+        h2.end_with_error(ClipazError::CaptureStart("lost-2".to_string()));
+        harness.take_events();
+
+        let t_retry1_died = t_retry1 + Duration::from_millis(500);
+        engine.tick(t_retry1_died);
+        assert!(
+            matches!(&engine.status().state, State::Reconnecting(r) if r.contains("lost-2")),
+            "dead retry must stay Reconnecting (not Recording), got {:?}",
+            engine.status().state
+        );
+        assert_eq!(engine.status().buffered_bytes, b"retry-bytes".len());
+        assert_eq!(harness.take_events(), vec![Event::Changed]);
+
+        // Retry's buffer remains saveable until retry #2 replaces it 2 seconds later.
+        engine.handle(Command::Save);
+        assert_eq!(harness.saver.calls(), vec![b"retry-bytes".to_vec()]);
+        assert_eq!(harness.take_events(), vec![Event::Saved]);
+
+        engine.tick(t_retry1_died + Duration::from_millis(1_999));
+        assert_eq!(harness.start_count(), 2);
+        engine.tick(t_retry1_died + Duration::from_secs(2));
+        h3.wait_read(1);
+        assert_eq!(harness.start_count(), 3);
+        assert_eq!(engine.status().buffered_bytes, 0);
+
+        engine.handle(Command::Quit);
+    }
+
+    #[test]
+    fn engine_handle_ticks_periodically_to_enter_recording() {
+        let (backend, backend_handle) = ControlledBackend::pair();
+        let mut backend_opt = Some(backend);
+        let saver = TestSaver::new();
+        let (changed_tx, changed_rx) = mpsc::channel();
+
+        let mut engine_handle = EngineHandle::spawn(
+            move |settings: &Settings| {
+                let backend = backend_opt
+                    .take()
+                    .ok_or_else(|| ClipazError::CaptureStart("already started".to_string()))?;
+                App::start(
+                    settings.to_config(),
+                    backend,
+                    SharedSaver(Arc::clone(&saver)),
+                )
+            },
+            move |ev| {
+                if ev == Event::Changed {
+                    let _ = changed_tx.send(());
+                }
+            },
+            false,
+        )
+        .expect("engine thread should spawn");
+
+        assert!(engine_handle.send(Command::Start(test_settings())));
+        backend_handle.wait_read(1);
+        backend_handle.push_chunk(b"live-stream", 2);
+
+        // Wait via the Event::Changed channel until a periodic tick observes bytes
+        // and transitions Starting -> Recording (no thread::sleep).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let status = engine_handle.status();
+            if status.state == State::Recording {
+                assert_eq!(status.buffered_bytes, b"live-stream".len());
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            changed_rx
+                .recv_timeout(remaining)
+                .expect("periodic engine tick should transition Starting -> Recording");
+        }
+
+        engine_handle.shutdown();
+        assert!(backend_handle.is_stopped());
+    }
+
+    #[test]
+    fn engine_loop_ticks_after_command_when_interval_elapsed() {
+        let (backend, backend_handle) = ControlledBackend::pair();
+        let mut backend_opt = Some(backend);
+        let saver = TestSaver::new();
+
+        let t0 = Instant::now();
+        let clock = Arc::new(Mutex::new(t0));
+        let clock_in_start = Arc::clone(&clock);
+        let clock_in_loop = Arc::clone(&clock);
+
+        let recorded_states: Arc<Mutex<Vec<State>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_states_cb = Arc::clone(&recorded_states);
+        let shared_slot: Arc<Mutex<Option<Arc<Mutex<Status>>>>> = Arc::new(Mutex::new(None));
+        let shared_slot_cb = Arc::clone(&shared_slot);
+
+        let engine = Engine::new(
+            move |settings: &Settings| {
+                let backend = backend_opt
+                    .take()
+                    .ok_or_else(|| ClipazError::CaptureStart("already started".to_string()))?;
+                let app = App::start(
+                    settings.to_config(),
+                    backend,
+                    SharedSaver(Arc::clone(&saver)),
+                )?;
+                // Push bytes while handling Start, and advance the injected clock past
+                // TICK_INTERVAL so the post-command tick branch must run immediately.
+                backend_handle.wait_read(1);
+                backend_handle.push_chunk(b"after-cmd", 2);
+                *clock_in_start.lock().unwrap() = t0 + TICK_INTERVAL;
+                Ok(app)
+            },
+            move |_ev| {
+                if let Some(shared) = shared_slot_cb.lock().unwrap().as_ref() {
+                    let state = shared.lock().unwrap().state.clone();
+                    recorded_states_cb.lock().unwrap().push(state);
+                }
+            },
+            false,
+        );
+        *shared_slot.lock().unwrap() = Some(engine.shared_status());
+
+        // Pre-queue both commands so recv_timeout returns Ok(_) on every iteration
+        // and never hits Timeout; Recording can only be reached via the post-command tick.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Command::Start(test_settings())).unwrap();
+        tx.send(Command::Quit).unwrap();
+
+        run_engine_loop_with(engine, rx, TICK_INTERVAL, move || {
+            *clock_in_loop.lock().unwrap()
+        });
+
+        let states = recorded_states.lock().unwrap();
+        assert!(
+            states.contains(&State::Recording),
+            "expected post-command tick to reach State::Recording, saw {states:?}"
         );
     }
 }

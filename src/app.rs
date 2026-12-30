@@ -134,16 +134,12 @@ impl<S> App<S> {
     /// Returns `true` while the background capture reader thread is still running.
     ///
     /// Becomes `false` once the reader thread ends for any reason (EOF, error,
-    /// explicit shutdown, or unexpected termination). Because the reader thread
-    /// records any error before clearing the capturing flag with `Release`
-    /// ordering, observing `false` here guarantees [`Self::last_error`] reflects
-    /// any terminal capture error.
+    /// explicit shutdown, or unexpected panic). Because the reader thread pushes
+    /// any final chunk and records any error before clearing the capturing flag
+    /// with `Release` ordering, observing `false` here guarantees subsequent
+    /// reads of [`Self::stats`] and [`Self::last_error`] see final values.
     pub fn is_capturing(&self) -> bool {
         self.capturing.load(Ordering::Acquire)
-            && self
-                .reader_handle
-                .as_ref()
-                .is_some_and(|handle| !handle.is_finished())
     }
 
     /// Returns the terminal capture error recorded by the reader thread, if any.
@@ -1236,6 +1232,44 @@ mod tests {
             1
         );
         assert!(app.is_capturing());
+        app.shutdown();
+        assert!(!app.is_capturing());
+    }
+
+    #[test]
+    fn is_capturing_turns_false_after_reader_panic() {
+        struct PanickingBackend {
+            dropped_tx: Option<mpsc::Sender<()>>,
+        }
+
+        impl CaptureBackend for PanickingBackend {
+            fn read_chunk(&mut self, _buf: &mut [u8]) -> Result<usize, ClipazError> {
+                panic!("simulated backend panic");
+            }
+
+            fn stop(&mut self) {}
+        }
+
+        impl Drop for PanickingBackend {
+            fn drop(&mut self) {
+                if let Some(tx) = self.dropped_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let backend = PanickingBackend {
+            dropped_tx: Some(dropped_tx),
+        };
+        let mut app = App::start(test_config(), backend, RecordingSaver::ok_default()).unwrap();
+
+        // `CapturingGuard` drops before the `backend` parameter on unwind, so
+        // receiving on `dropped_rx` guarantees `capturing` is already `false`.
+        dropped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("panicking reader thread should unwind and drop backend");
+        assert!(!app.is_capturing());
         app.shutdown();
         assert!(!app.is_capturing());
     }
