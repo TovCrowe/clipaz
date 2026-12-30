@@ -12,6 +12,8 @@ use clipaz::app::App;
 #[cfg(target_os = "linux")]
 use clipaz::capture::linux::LinuxCapture;
 use clipaz::capture::test_pattern::TestPatternCapture;
+#[cfg(target_os = "windows")]
+use clipaz::capture::windows::WindowsCapture;
 use clipaz::cli::{CliOptions, parse_args, usage};
 use clipaz::error::ClipazError;
 use clipaz::saver::{ClipSaver, FfmpegSaver};
@@ -313,10 +315,17 @@ fn start_app(options: CliOptions) -> Result<(App<FfmpegSaver>, &'static str), Cl
         Ok((app, "linux-wayland"))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        let backend = WindowsCapture::start(&options.config, 0)?;
+        let app = App::start(options.config, backend, FfmpegSaver::new())?;
+        Ok((app, "windows-ddagrab"))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         Err(ClipazError::CaptureStart(
-            "live desktop capture is currently only supported on Linux; run with --test-pattern"
+            "live desktop capture is currently only supported on Linux and Windows; run with --test-pattern"
                 .to_string(),
         ))
     }

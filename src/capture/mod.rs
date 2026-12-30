@@ -4,11 +4,12 @@ pub mod linux;
 #[cfg(target_os = "linux")]
 pub mod linux_portal;
 pub mod test_pattern;
+pub mod windows;
 
 use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStdout, Command};
+use std::process::{Child, ChildStdout, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -49,7 +50,17 @@ pub trait CaptureBackend: Send {
     }
 }
 
-/// Shared lifecycle wrapper for child-process capture backends (`gst-launch-1.0`)
+/// Result of a single read attempt from a [`ChildStream`].
+pub(crate) enum StreamRead {
+    /// Read `n` bytes into the caller's buffer (`0` when `buf` was empty).
+    Bytes(usize),
+    /// The stream was explicitly stopped or had already reached EOF.
+    Stopped,
+    /// The child closed stdout without `stop` being requested, and has now been reaped.
+    Exited(Option<ExitStatus>),
+}
+
+/// Shared lifecycle wrapper for child-process capture backends (`gst-launch-1.0`, `ffmpeg`)
 /// that stream MPEG-TS bytes over stdout.
 ///
 /// Guarantees child process kill+reap on [`ChildStream::stop`], [`Drop`], and via
@@ -96,13 +107,16 @@ impl ChildStream {
         self.stopped.load(Ordering::Acquire)
     }
 
-    pub(crate) fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, ClipazError> {
-        if self.stopped.load(Ordering::Acquire) || buf.is_empty() {
-            return Ok(0);
+    pub(crate) fn read_outcome(&mut self, buf: &mut [u8]) -> Result<StreamRead, ClipazError> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(StreamRead::Stopped);
+        }
+        if buf.is_empty() {
+            return Ok(StreamRead::Bytes(0));
         }
 
         let Some(stdout) = self.stdout.as_mut() else {
-            return Ok(0);
+            return Ok(StreamRead::Stopped);
         };
 
         loop {
@@ -110,33 +124,46 @@ impl ChildStream {
                 Ok(0) => {
                     self.stdout = None;
                     if self.stopped.load(Ordering::Acquire) {
-                        return Ok(0);
+                        return Ok(StreamRead::Stopped);
                     }
                     let child = {
                         let mut guard = self.child.lock().unwrap_or_else(PoisonError::into_inner);
                         guard.take()
                     };
-                    if let Some(child) = child {
-                        let status = ChildReapGuard::new(child).wait()?;
-                        if !status.success() && !self.stopped.load(Ordering::Acquire) {
-                            return Err(ClipazError::CaptureStopped);
-                        }
+                    let status = if let Some(child) = child {
+                        Some(ChildReapGuard::new(child).wait()?)
+                    } else {
+                        None
+                    };
+                    if self.stopped.load(Ordering::Acquire) {
+                        return Ok(StreamRead::Stopped);
                     }
-                    return Ok(0);
+                    return Ok(StreamRead::Exited(status));
                 }
-                Ok(n) => return Ok(n),
+                Ok(n) => return Ok(StreamRead::Bytes(n)),
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                     if self.stopped.load(Ordering::Acquire) {
-                        return Ok(0);
+                        return Ok(StreamRead::Stopped);
                     }
                 }
                 Err(err) => {
                     if self.stopped.load(Ordering::Acquire) {
-                        return Ok(0);
+                        return Ok(StreamRead::Stopped);
                     }
                     return Err(ClipazError::Io(err));
                 }
             }
+        }
+    }
+
+    pub(crate) fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, ClipazError> {
+        match self.read_outcome(buf)? {
+            StreamRead::Bytes(n) => Ok(n),
+            StreamRead::Stopped => Ok(0),
+            StreamRead::Exited(Some(status)) if !status.success() => {
+                Err(ClipazError::CaptureStopped)
+            }
+            StreamRead::Exited(_) => Ok(0),
         }
     }
 
