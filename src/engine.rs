@@ -2088,4 +2088,49 @@ mod tests {
             "stale queued Start(30) should be skipped in favor of newer Start(120)"
         );
     }
+
+    #[test]
+    fn start_is_superseded_handles_stop_save_quit_and_empty_queue() {
+        let not_quitting = AtomicBool::new(false);
+        let quitting = AtomicBool::new(true);
+
+        // Empty queue is not superseded unless quit_requested is armed.
+        assert!(!start_is_superseded(&VecDeque::new(), &not_quitting));
+        assert!(start_is_superseded(&VecDeque::new(), &quitting));
+
+        // A queued Stop or newer Start supersedes the pending Start.
+        assert!(start_is_superseded(
+            &VecDeque::from([Command::Stop]),
+            &not_quitting
+        ));
+        assert!(start_is_superseded(
+            &VecDeque::from([Command::Start(test_settings())]),
+            &not_quitting
+        ));
+
+        // A queued Save stops the scan so a Start ahead of a Save is not skipped
+        // by a later Start/Stop unless quit_requested is set.
+        assert!(!start_is_superseded(
+            &VecDeque::from([Command::Save, Command::Start(test_settings())]),
+            &not_quitting
+        ));
+        assert!(!start_is_superseded(
+            &VecDeque::from([Command::Save, Command::Stop]),
+            &not_quitting
+        ));
+        assert!(start_is_superseded(
+            &VecDeque::from([Command::Save, Command::Start(test_settings())]),
+            &quitting
+        ));
+
+        // A queued Quit alone without quit_requested preserves direct loop-test semantics.
+        assert!(!start_is_superseded(
+            &VecDeque::from([Command::Quit]),
+            &not_quitting
+        ));
+        assert!(start_is_superseded(
+            &VecDeque::from([Command::Quit]),
+            &quitting
+        ));
+    }
 }

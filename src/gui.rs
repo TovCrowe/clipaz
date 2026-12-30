@@ -71,6 +71,7 @@ pub struct ClipazGui {
     applied_settings: Settings,
     draft_settings: Settings,
     close_requested: Arc<AtomicBool>,
+    folder_picker_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
 }
 
 impl ClipazGui {
@@ -93,6 +94,22 @@ impl ClipazGui {
             applied_settings: settings.clone(),
             draft_settings: settings,
             close_requested,
+            folder_picker_rx: None,
+        }
+    }
+
+    fn poll_folder_picker(&mut self) {
+        if let Some(rx) = self.folder_picker_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(Some(picked)) => {
+                    self.draft_settings.output_dir = picked;
+                    self.folder_picker_rx = None;
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.folder_picker_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
     }
 
@@ -217,13 +234,27 @@ impl ClipazGui {
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button("Change…").clicked() {
+            let picker_open = self.folder_picker_rx.is_some();
+            if ui
+                .add_enabled(!picker_open, egui::Button::new("Change…"))
+                .clicked()
+            {
                 let mut dialog = rfd::FileDialog::new().set_parent(&*frame);
                 if self.draft_settings.output_dir.is_dir() {
                     dialog = dialog.set_directory(&self.draft_settings.output_dir);
                 }
-                if let Some(picked) = dialog.pick_folder() {
-                    self.draft_settings.output_dir = picked;
+                let (tx, rx) = mpsc::channel();
+                let ctx = ui.ctx().clone();
+                if thread::Builder::new()
+                    .name("clipaz-folder-picker".to_string())
+                    .spawn(move || {
+                        let picked = dialog.pick_folder();
+                        let _ = tx.send(picked);
+                        ctx.request_repaint();
+                    })
+                    .is_ok()
+                {
+                    self.folder_picker_rx = Some(rx);
                 }
             }
 
@@ -253,12 +284,14 @@ impl ClipazGui {
 
 impl eframe::App for ClipazGui {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_folder_picker();
         if self.close_requested.load(Ordering::Acquire) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.poll_folder_picker();
         let status = self.current_status();
 
         egui::CentralPanel::default().show(ui, |ui| {

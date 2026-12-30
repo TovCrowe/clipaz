@@ -5,7 +5,7 @@ use std::io;
 /// Unified error type for `clipaz` operations.
 #[derive(Debug)]
 pub enum ClipazError {
-    /// Configuration validation or CLI argument parsing failed.
+    /// Configuration validation failed.
     InvalidConfig(String),
     /// An underlying I/O operation failed.
     Io(io::Error),

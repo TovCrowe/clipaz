@@ -165,15 +165,17 @@ fn main() -> ExitCode {
     let signal_watcher = {
         use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1};
 
-        // Register conditional shutdown BEFORE `SignalWatcher` so a first SIGINT/SIGTERM
-        // triggers a clean window close (arming `close_requested`), and a second signal
-        // forces immediate process exit if shutdown is stuck.
+        // Register conditional shutdown BEFORE `flag::register` and `SignalWatcher` so
+        // the first SIGINT/SIGTERM only arms `close_requested` (taking the clean exit),
+        // and a second signal forces immediate exit even after the watcher has stopped.
         for sig in [SIGINT, SIGTERM] {
             if let Err(err) = signal_hook::flag::register_conditional_shutdown(
                 sig,
                 128 + sig,
                 Arc::clone(&close_requested),
-            ) {
+            )
+            .and_then(|_| signal_hook::flag::register(sig, Arc::clone(&close_requested)))
+            {
                 report_startup_error(&format!("failed to register signal handlers: {err}"));
                 engine.shutdown_with_starting_timeout(STARTING_SHUTDOWN_TIMEOUT);
                 return ExitCode::FAILURE;
@@ -219,9 +221,6 @@ fn main() -> ExitCode {
             )))
         }),
     );
-
-    // Arm forced exit for any subsequent SIGINT/SIGTERM while waiting for shutdown.
-    close_requested.store(true, Ordering::SeqCst);
 
     #[cfg(target_os = "linux")]
     signal_watcher.stop();
