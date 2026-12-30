@@ -18,6 +18,8 @@ use clipaz::engine::Command;
 use clipaz::engine::{EngineHandle, Event, STARTING_SHUTDOWN_TIMEOUT};
 use clipaz::error::ClipazError;
 use clipaz::gui::{ClipazGui, WINDOW_TITLE, native_options};
+#[cfg(target_os = "linux")]
+use clipaz::hotkey_linux::PortalHotkeyWatcher;
 use clipaz::saver::FfmpegSaver;
 use clipaz::settings::Settings;
 use eframe::egui;
@@ -244,6 +246,18 @@ fn main() -> ExitCode {
         }
     };
 
+    #[cfg(target_os = "linux")]
+    let hotkey_watcher = {
+        let hotkey_ctx = Arc::clone(&egui_ctx_slot);
+        PortalHotkeyWatcher::spawn(engine.sender(), move || {
+            if let Some(ctx) = hotkey_ctx.get() {
+                ctx.request_repaint();
+            }
+        })
+    };
+    #[cfg(target_os = "linux")]
+    let hotkey_handle = hotkey_watcher.handle();
+
     let engine_tx = engine.sender();
     let shared_status = engine.shared_status();
     let creator_ctx = Arc::clone(&egui_ctx_slot);
@@ -262,12 +276,17 @@ fn main() -> ExitCode {
                 engine_tx,
                 shared_status,
                 creator_close,
+                #[cfg(target_os = "linux")]
+                hotkey_handle,
             )))
         }),
     );
 
     #[cfg(target_os = "linux")]
-    signal_watcher.stop();
+    {
+        signal_watcher.stop();
+        hotkey_watcher.stop();
+    }
 
     engine.shutdown_with_starting_timeout(STARTING_SHUTDOWN_TIMEOUT);
 

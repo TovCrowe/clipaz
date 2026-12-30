@@ -36,10 +36,17 @@ A lightweight replay-buffer screen recorder for Windows and Linux. `clipaz` keep
 
 1. Build and run with `cargo run --release` (or run the compiled `clipaz` binary).
 2. Choose a screen in the system ScreenCast portal dialog.
-3. Click **Save clip** or trigger a save from a global desktop shortcut with:
-   ```sh
-   pkill -USR1 clipaz
-   ```
+3. On the first launch, your desktop may also ask you to allow the **Save replay clip** shortcut. `Ctrl+F10` is suggested; you can pick another key.
+4. Press the shortcut (or click **Save clip**) to save the rolling buffer. It works while the window is minimized.
+5. To change the key, click **Configure…** in the window, or use your desktop's shortcut settings.
+
+The shortcut needs a desktop with the `GlobalShortcuts` portal, such as KDE Plasma, and an `xdg-desktop-portal` recent enough to register app IDs. If the window says the hotkey is unavailable, hover over the message for the reason, and bind this command to a key in your desktop settings instead:
+
+```sh
+pkill -USR1 clipaz
+```
+
+At startup, `clipaz` writes `io.github.TovCrowe.clipaz.desktop` to `~/.local/share/applications` (or `$XDG_DATA_HOME/applications`). The portal needs it to recognize the app, and it also adds `clipaz` to your application menu. Delete the file if you remove `clipaz`.
 
 ## Known limits (v0.2)
 
