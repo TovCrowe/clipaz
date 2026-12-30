@@ -1,0 +1,430 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread;
+
+use eframe::egui;
+
+use crate::engine::{Command, State, Status};
+use crate::settings::{
+    BITRATE_MBPS_RANGE, DURATION_SECS_RANGE, FPS_RANGE, MONITOR_RANGE, Settings,
+};
+
+/// Application window title and persistence identifier.
+pub const WINDOW_TITLE: &str = "clipaz";
+
+/// Key under which [`Settings`] are stored in [`eframe::Storage`].
+pub const SETTINGS_STORAGE_KEY: &str = "settings";
+
+const SHOW_WINDOWS_CAPTURE_FIELDS: bool = !cfg!(target_os = "linux");
+
+const COLOR_RECORDING: egui::Color32 = egui::Color32::from_rgb(0x3f, 0xb9, 0x50);
+const COLOR_PENDING: egui::Color32 = egui::Color32::from_rgb(0xd2, 0x99, 0x22);
+const COLOR_FAILED: egui::Color32 = egui::Color32::from_rgb(0xf8, 0x51, 0x49);
+const COLOR_STOPPED: egui::Color32 = egui::Color32::from_rgb(0x8b, 0x94, 0x9e);
+
+/// Loads persisted [`Settings`] from `eframe` storage.
+///
+/// Returns [`Settings::default`] if storage is unavailable, the key is missing,
+/// or the stored data is unreadable. Partial records use defaults for missing
+/// fields and clamp out-of-range values automatically via [`Settings`]'s
+/// `Deserialize` implementation.
+pub fn load_settings(storage: Option<&dyn eframe::Storage>) -> Settings {
+    storage
+        .and_then(|s| eframe::get_value::<Settings>(s, SETTINGS_STORAGE_KEY))
+        .unwrap_or_default()
+}
+
+/// Persists clamped [`Settings`] into `eframe` storage.
+pub fn save_settings(storage: &mut dyn eframe::Storage, settings: &Settings) {
+    eframe::set_value(storage, SETTINGS_STORAGE_KEY, &settings.clone().clamped());
+}
+
+/// Builds the default [`eframe::NativeOptions`] for the `clipaz` window.
+pub fn native_options() -> eframe::NativeOptions {
+    let initial_height = if SHOW_WINDOWS_CAPTURE_FIELDS {
+        300.0
+    } else {
+        245.0
+    };
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(WINDOW_TITLE)
+            .with_app_id(WINDOW_TITLE)
+            .with_inner_size([390.0, initial_height])
+            .with_min_inner_size([340.0, 210.0]),
+        persist_window: true,
+        run_and_return: true,
+        ..eframe::NativeOptions::default()
+    }
+}
+
+/// Main `eframe` window displaying live capture status, save action, and settings.
+///
+/// The UI thread never blocks on capture, FFmpeg, or saving; it only sends
+/// [`Command`]s to the background engine thread and renders snapshots of [`Status`].
+pub struct ClipazGui {
+    engine_tx: mpsc::Sender<Command>,
+    shared_status: Arc<Mutex<Status>>,
+    applied_settings: Settings,
+    draft_settings: Settings,
+    close_requested: Arc<AtomicBool>,
+}
+
+impl ClipazGui {
+    /// Creates the GUI from `eframe`'s [`CreationContext`], restores persisted
+    /// [`Settings`], and immediately instructs the engine to start recording.
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        engine_tx: mpsc::Sender<Command>,
+        shared_status: Arc<Mutex<Status>>,
+        close_requested: Arc<AtomicBool>,
+    ) -> Self {
+        let settings = load_settings(cc.storage);
+        if !close_requested.load(Ordering::Acquire) {
+            let _ = engine_tx.send(Command::Start(settings.clone()));
+        }
+
+        Self {
+            engine_tx,
+            shared_status,
+            applied_settings: settings.clone(),
+            draft_settings: settings,
+            close_requested,
+        }
+    }
+
+    fn current_status(&self) -> Status {
+        self.shared_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn send_command(&self, cmd: Command) {
+        let _ = self.engine_tx.send(cmd);
+    }
+
+    fn render_header(&self, ui: &mut egui::Ui, status: &Status) {
+        let (dot_color, status_text) = status_presentation(&status.state);
+        let can_start = matches!(status.state, State::Stopped | State::Failed(_));
+        let toggle_label = if can_start { "Start" } else { "Stop" };
+        let buffered_text = format_buffered_bytes(status.buffered_bytes);
+
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(toggle_label).clicked() {
+                    if can_start {
+                        self.send_command(Command::Start(self.applied_settings.clone()));
+                    } else {
+                        self.send_command(Command::Stop);
+                    }
+                }
+
+                ui.label(egui::RichText::new(buffered_text).weak());
+
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new("●").color(dot_color));
+                    ui.add(egui::Label::new(status_text).wrap());
+                });
+            });
+        });
+    }
+
+    fn render_save_section(&self, ui: &mut egui::Ui, status: &Status) {
+        let can_save = status.buffered_bytes > 0;
+        let save_button =
+            egui::Button::new("Save clip").min_size(egui::vec2(ui.available_width(), 32.0));
+        if ui.add_enabled(can_save, save_button).clicked() {
+            self.send_command(Command::Save);
+        }
+
+        ui.add_space(4.0);
+
+        match &status.last_save {
+            Some(Ok(path)) => {
+                let label = format_saved_clip(path);
+                ui.add(egui::Label::new(label).wrap())
+                    .on_hover_text(path.display().to_string());
+            }
+            Some(Err(err)) => {
+                ui.add(egui::Label::new(egui::RichText::new(err).color(COLOR_FAILED)).wrap());
+            }
+            None => {
+                ui.label("");
+            }
+        }
+    }
+
+    fn render_settings(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        egui::Grid::new("clipaz_settings_grid")
+            .num_columns(4)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Length");
+                ui.add(
+                    egui::DragValue::new(&mut self.draft_settings.duration_secs)
+                        .range(DURATION_SECS_RANGE)
+                        .suffix(" s"),
+                );
+
+                ui.label("FPS");
+                ui.add(egui::DragValue::new(&mut self.draft_settings.fps).range(FPS_RANGE));
+                ui.end_row();
+
+                ui.label("Quality");
+                ui.add(
+                    egui::DragValue::new(&mut self.draft_settings.bitrate_mbps)
+                        .range(BITRATE_MBPS_RANGE)
+                        .suffix(" Mbps"),
+                );
+
+                if SHOW_WINDOWS_CAPTURE_FIELDS {
+                    ui.label("Monitor");
+                    ui.add(
+                        egui::DragValue::new(&mut self.draft_settings.monitor).range(MONITOR_RANGE),
+                    );
+                }
+                ui.end_row();
+            });
+
+        if SHOW_WINDOWS_CAPTURE_FIELDS {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Hotkey");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft_settings.hotkey)
+                        .desired_width(140.0),
+                );
+            });
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Folder");
+            let folder_display = self.draft_settings.output_dir.display().to_string();
+            ui.add(egui::Label::new(egui::RichText::new(&folder_display).weak()).wrap())
+                .on_hover_text(folder_display);
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Change…").clicked() {
+                let mut dialog = rfd::FileDialog::new();
+                if self.draft_settings.output_dir.is_dir() {
+                    dialog = dialog.set_directory(&self.draft_settings.output_dir);
+                }
+                if let Some(picked) = dialog.pick_folder() {
+                    self.draft_settings.output_dir = picked;
+                }
+            }
+
+            if ui.button("Open").clicked() {
+                open_folder(self.draft_settings.output_dir.clone());
+            }
+
+            let has_changes = self.draft_settings != self.applied_settings;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(has_changes, egui::Button::new("Apply"))
+                    .clicked()
+                {
+                    let next = self.draft_settings.clone().clamped();
+                    self.draft_settings = next.clone();
+                    self.applied_settings = next.clone();
+                    if let Some(storage) = frame.storage_mut() {
+                        save_settings(storage, &self.applied_settings);
+                        storage.flush();
+                    }
+                    self.send_command(Command::Start(next));
+                }
+            });
+        });
+    }
+}
+
+impl eframe::App for ClipazGui {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.close_requested.load(Ordering::Acquire) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let status = self.current_status();
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            self.render_header(ui, &status);
+            ui.add_space(4.0);
+            self.render_save_section(ui, &status);
+            ui.separator();
+            self.render_settings(ui, frame);
+        });
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        save_settings(storage, &self.applied_settings);
+    }
+}
+
+fn status_presentation(state: &State) -> (egui::Color32, String) {
+    match state {
+        State::Stopped => (COLOR_STOPPED, "Stopped".to_string()),
+        State::Starting => (COLOR_PENDING, "Starting…".to_string()),
+        State::Recording => (COLOR_RECORDING, "Recording".to_string()),
+        State::Reconnecting(reason) => {
+            let trimmed = reason.trim();
+            let text = if trimmed.is_empty() {
+                "Reconnecting…".to_string()
+            } else {
+                format!("Reconnecting: {trimmed}")
+            };
+            (COLOR_PENDING, text)
+        }
+        State::Failed(reason) => {
+            let trimmed = reason.trim();
+            let text = if trimmed.is_empty() {
+                "Failed".to_string()
+            } else {
+                trimmed.to_string()
+            };
+            (COLOR_FAILED, text)
+        }
+    }
+}
+
+fn format_buffered_bytes(bytes: usize) -> String {
+    const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
+    if bytes == 0 {
+        return "0 MB".to_string();
+    }
+    let mib = bytes as f64 / BYTES_PER_MIB;
+    if mib < 0.1 {
+        "< 0.1 MB".to_string()
+    } else if mib < 1.0 {
+        format!("{mib:.1} MB")
+    } else {
+        format!("{mib:.0} MB")
+    }
+}
+
+fn format_saved_clip(path: &Path) -> String {
+    let display = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| path.display().to_string());
+    format!("Saved {display}")
+}
+
+/// Opens `dir` in the platform file manager on a detached thread so the UI
+/// never blocks and Unix child processes are always reaped.
+fn open_folder(dir: PathBuf) {
+    let _ = thread::Builder::new()
+        .name("clipaz-open-folder".to_string())
+        .spawn(move || {
+            let dir = if dir.is_relative() {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&dir))
+                    .unwrap_or(dir)
+            } else {
+                dir
+            };
+            let _ = fs::create_dir_all(&dir);
+            let program = if cfg!(target_os = "windows") {
+                "explorer"
+            } else if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            let mut cmd = ProcessCommand::new(program);
+            cmd.arg(&dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            crate::hide_console_window(&mut cmd);
+            let _ = cmd.status();
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use eframe::Storage;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MemoryStorage(HashMap<String, String>);
+
+    impl eframe::Storage for MemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn settings_survive_a_round_trip() {
+        let mut storage = MemoryStorage::default();
+        let expected = Settings {
+            duration_secs: 45,
+            fps: 120,
+            bitrate_mbps: 25,
+            monitor: 2,
+            output_dir: PathBuf::from("/tmp/clipaz_custom_clips"),
+            hotkey: "Ctrl+Shift+F9".to_string(),
+        };
+
+        save_settings(&mut storage, &expected);
+        let loaded = load_settings(Some(&storage));
+
+        assert_eq!(loaded, expected);
+    }
+
+    #[test]
+    fn missing_settings_fields_use_defaults() {
+        let defaults = Settings::default();
+
+        // Missing storage and empty storage both yield defaults.
+        assert_eq!(load_settings(None), defaults);
+        let mut storage = MemoryStorage::default();
+        assert_eq!(load_settings(Some(&storage)), defaults);
+
+        // Partial RON record keeps provided fields and fills omitted ones with defaults.
+        storage.set_string(
+            SETTINGS_STORAGE_KEY,
+            "(duration_secs: 75, bitrate_mbps: 20)".to_string(),
+        );
+        let partial = load_settings(Some(&storage));
+        assert_eq!(partial.duration_secs, 75);
+        assert_eq!(partial.bitrate_mbps, 20);
+        assert_eq!(partial.fps, defaults.fps);
+        assert_eq!(partial.monitor, defaults.monitor);
+        assert_eq!(partial.output_dir, defaults.output_dir);
+        assert_eq!(partial.hotkey, defaults.hotkey);
+
+        // Empty struct record uses defaults for every field.
+        storage.set_string(SETTINGS_STORAGE_KEY, "()".to_string());
+        assert_eq!(load_settings(Some(&storage)), defaults);
+
+        // Corrupt / unreadable data falls back cleanly to defaults.
+        storage.set_string(SETTINGS_STORAGE_KEY, "(((not valid ron".to_string());
+        assert_eq!(load_settings(Some(&storage)), defaults);
+    }
+}

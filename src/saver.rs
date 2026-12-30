@@ -139,12 +139,13 @@ impl CommandRunner for ProcessCommandRunner {
         args: &[OsString],
         stdin_bytes: &[u8],
     ) -> Result<CommandOutput, io::Error> {
-        let child = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        crate::hide_console_window(&mut cmd);
+        let child = cmd.spawn()?;
 
         let mut guard = ChildGuard::new(child);
         let mut stdin = guard.take_stdin()?;

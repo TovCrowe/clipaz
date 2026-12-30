@@ -189,6 +189,8 @@ pub(crate) fn run_probe_command(
         cmd.process_group(0);
     }
 
+    crate::hide_console_window(&mut cmd);
+
     let child = cmd.spawn()?;
     let mut guard = ProbeChildGuard::new(child);
     let Some(mut stdout) = guard.take_stdout() else {

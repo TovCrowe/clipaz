@@ -1,6 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -423,10 +423,29 @@ fn capture_end_reason<S>(app: &App<S>) -> String {
         .unwrap_or_else(|| ClipazError::CaptureStopped.to_string())
 }
 
+/// Maximum time shutdown waits for an engine still in [`State::Starting`] before
+/// giving up (e.g. if an open Linux screen picker is blocking capture startup).
+pub const STARTING_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Polling quantum used while checking whether an exiting engine is still in [`State::Starting`].
+const SHUTDOWN_POLL_SLICE: Duration = Duration::from_millis(50);
+
+struct FinishedGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for FinishedGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *done = true;
+        cvar.notify_all();
+    }
+}
+
 /// Handle to a background thread running an [`Engine`].
 pub struct EngineHandle {
     tx: mpsc::Sender<Command>,
     status: Arc<Mutex<Status>>,
+    finished: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -453,15 +472,21 @@ impl EngineHandle {
     {
         let engine = Engine::new(start_app, on_event, reconnect);
         let status = engine.shared_status();
+        let finished = Arc::new((Mutex::new(false), Condvar::new()));
+        let finished_in_thread = Arc::clone(&finished);
         let (tx, rx) = mpsc::channel();
 
         let thread = thread::Builder::new()
             .name("clipaz-engine".to_string())
-            .spawn(move || run_engine_loop(engine, rx))?;
+            .spawn(move || {
+                let _guard = FinishedGuard(finished_in_thread);
+                run_engine_loop(engine, rx);
+            })?;
 
         Ok(Self {
             tx,
             status,
+            finished,
             thread: Some(thread),
         })
     }
@@ -502,6 +527,69 @@ impl EngineHandle {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+    }
+
+    /// Sends [`Command::Quit`] and waits for the engine thread to exit, waiting as
+    /// long as any save needs and only giving up after `starting_timeout` if the
+    /// engine remains stuck in [`State::Starting`].
+    ///
+    /// Returns `true` if the engine thread exited cleanly, or `false` if shutdown
+    /// gave up while capture was still `Starting` (detaching the blocked thread so
+    /// [`Drop`] will not hang).
+    pub fn shutdown_with_starting_timeout(&mut self, starting_timeout: Duration) -> bool {
+        let _ = self.tx.send(Command::Quit);
+        if self.thread.is_none() {
+            return true;
+        }
+
+        let (lock, cvar) = &*self.finished;
+        if *lock.lock().unwrap_or_else(PoisonError::into_inner) {
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+            return true;
+        }
+
+        let mut starting_since: Option<Instant> = None;
+
+        loop {
+            let is_starting = {
+                let guard = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+                matches!(guard.state, State::Starting)
+            };
+
+            let wait_step = if is_starting {
+                let since = *starting_since.get_or_insert_with(Instant::now);
+                let elapsed = Instant::now().saturating_duration_since(since);
+                if elapsed >= starting_timeout {
+                    // Detach the blocked thread so `Drop` will not block forever.
+                    let _ = self.thread.take();
+                    return false;
+                }
+                starting_timeout
+                    .saturating_sub(elapsed)
+                    .min(SHUTDOWN_POLL_SLICE)
+            } else {
+                starting_since = None;
+                SHUTDOWN_POLL_SLICE
+            };
+
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if *guard {
+                break;
+            }
+            let (guard, _) = cvar
+                .wait_timeout(guard, wait_step)
+                .unwrap_or_else(PoisonError::into_inner);
+            if *guard {
+                break;
+            }
+        }
+
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        true
     }
 }
 
@@ -1701,5 +1789,146 @@ mod tests {
             states.contains(&State::Recording),
             "expected post-command tick to reach State::Recording, saw {states:?}"
         );
+    }
+
+    #[test]
+    fn shutdown_with_starting_timeout_gives_up_when_stuck_in_starting() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let mut engine_handle = EngineHandle::spawn(
+            move |_settings: &Settings| -> Result<App<SharedSaver>, ClipazError> {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Err(ClipazError::CaptureStart("canceled".to_string()))
+            },
+            |_ev| {},
+            false,
+        )
+        .expect("engine thread should spawn");
+
+        assert!(engine_handle.send(Command::Start(test_settings())));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("start_app should be entered");
+        assert_eq!(engine_handle.status().state, State::Starting);
+
+        let exited_cleanly =
+            engine_handle.shutdown_with_starting_timeout(Duration::from_millis(60));
+        assert!(
+            !exited_cleanly,
+            "shutdown must give up when engine remains stuck in Starting"
+        );
+
+        // Dropping the handle after giving up must not block on the detached thread.
+        drop(engine_handle);
+        let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn shutdown_with_starting_timeout_waits_for_in_progress_save_past_starting_timeout() {
+        struct GateSaver {
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            release_rx: Mutex<mpsc::Receiver<()>>,
+            completed: AtomicBool,
+        }
+
+        struct ArcGateSaver(Arc<GateSaver>);
+
+        impl ClipSaver for ArcGateSaver {
+            fn save(
+                &self,
+                mpegts_bytes: &[u8],
+                output_dir: &Path,
+            ) -> Result<ClipMetadata, ClipazError> {
+                if let Some(tx) = self.0.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.0.release_rx.lock().unwrap().recv();
+                self.0.completed.store(true, Ordering::Release);
+                Ok(ClipMetadata {
+                    path: output_dir.join("clip_gated.mp4"),
+                    bytes_written: mpegts_bytes.len() as u64,
+                })
+            }
+        }
+
+        let (backend, backend_handle) = ControlledBackend::pair();
+        let mut backend_opt = Some(backend);
+        let (save_entered_tx, save_entered_rx) = mpsc::channel();
+        let (save_release_tx, save_release_rx) = mpsc::channel();
+        let saver = Arc::new(GateSaver {
+            entered_tx: Mutex::new(Some(save_entered_tx)),
+            release_rx: Mutex::new(save_release_rx),
+            completed: AtomicBool::new(false),
+        });
+        let saver_for_start = Arc::clone(&saver);
+        let (changed_tx, changed_rx) = mpsc::channel();
+
+        let mut engine_handle = EngineHandle::spawn(
+            move |settings: &Settings| {
+                let backend = backend_opt
+                    .take()
+                    .ok_or_else(|| ClipazError::CaptureStart("already started".to_string()))?;
+                App::start(
+                    settings.to_config(),
+                    backend,
+                    ArcGateSaver(Arc::clone(&saver_for_start)),
+                )
+            },
+            move |ev| {
+                if ev == Event::Changed {
+                    let _ = changed_tx.send(());
+                }
+            },
+            false,
+        )
+        .expect("engine thread should spawn");
+
+        assert!(engine_handle.send(Command::Start(test_settings())));
+        backend_handle.wait_read(1);
+        backend_handle.push_chunk(b"buffered-video", 2);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if engine_handle.status().state == State::Recording {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            changed_rx
+                .recv_timeout(remaining)
+                .expect("engine should reach Recording");
+        }
+
+        assert!(engine_handle.send(Command::Save));
+        save_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("save should be in progress");
+
+        let (shutdown_done_tx, shutdown_done_rx) = mpsc::channel();
+        let shutdown_thread = thread::spawn(move || {
+            let exited_cleanly =
+                engine_handle.shutdown_with_starting_timeout(Duration::from_millis(10));
+            let _ = shutdown_done_tx.send(exited_cleanly);
+        });
+
+        // Must NOT give up after the 10ms starting timeout while a save is running.
+        assert!(
+            matches!(
+                shutdown_done_rx.recv_timeout(Duration::from_millis(80)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "shutdown must keep waiting for an in-progress save"
+        );
+
+        save_release_tx.send(()).unwrap();
+        let exited_cleanly = shutdown_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown should finish once the save completes");
+        shutdown_thread.join().unwrap();
+
+        assert!(exited_cleanly);
+        assert!(saver.completed.load(Ordering::Acquire));
+        assert!(backend_handle.is_stopped());
     }
 }
