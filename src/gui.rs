@@ -144,7 +144,11 @@ impl ClipazGui {
 
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new("●").color(dot_color));
-                    ui.add(egui::Label::new(status_text).wrap());
+                    let preview = truncate_error_preview(&status_text);
+                    let response = ui.add(egui::Label::new(&preview).wrap());
+                    if preview != status_text.trim() {
+                        response.on_hover_text(&status_text);
+                    }
                 });
             });
         });

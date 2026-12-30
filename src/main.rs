@@ -139,6 +139,25 @@ impl Drop for SignalWatcher {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn register_shutdown_signals(
+    signals: &[i32],
+    close_requested: &Arc<AtomicBool>,
+) -> Result<(), std::io::Error> {
+    // Register conditional shutdown BEFORE `flag::register` so the first signal
+    // only arms `close_requested` (taking the clean exit), and a second signal
+    // forces immediate exit with `128 + sig`, even after the watcher has stopped.
+    for &sig in signals {
+        signal_hook::flag::register_conditional_shutdown(
+            sig,
+            128 + sig,
+            Arc::clone(close_requested),
+        )?;
+        signal_hook::flag::register(sig, Arc::clone(close_requested))?;
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let egui_ctx_slot: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let repaint_ctx = Arc::clone(&egui_ctx_slot);
@@ -165,21 +184,10 @@ fn main() -> ExitCode {
     let signal_watcher = {
         use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1};
 
-        // Register conditional shutdown BEFORE `flag::register` and `SignalWatcher` so
-        // the first SIGINT/SIGTERM only arms `close_requested` (taking the clean exit),
-        // and a second signal forces immediate exit even after the watcher has stopped.
-        for sig in [SIGINT, SIGTERM] {
-            if let Err(err) = signal_hook::flag::register_conditional_shutdown(
-                sig,
-                128 + sig,
-                Arc::clone(&close_requested),
-            )
-            .and_then(|_| signal_hook::flag::register(sig, Arc::clone(&close_requested)))
-            {
-                report_startup_error(&format!("failed to register signal handlers: {err}"));
-                engine.shutdown_with_starting_timeout(STARTING_SHUTDOWN_TIMEOUT);
-                return ExitCode::FAILURE;
-            }
+        if let Err(err) = register_shutdown_signals(&[SIGINT, SIGTERM], &close_requested) {
+            report_startup_error(&format!("failed to register signal handlers: {err}"));
+            engine.shutdown_with_starting_timeout(STARTING_SHUTDOWN_TIMEOUT);
+            return ExitCode::FAILURE;
         }
 
         let close_flag = Arc::clone(&close_requested);
@@ -251,7 +259,7 @@ mod tests {
     use clipaz::saver::{ClipMetadata, ClipSaver};
     use clipaz::settings::Settings;
 
-    use super::{SignalAction, SignalWatcher, map_signal};
+    use super::{SignalAction, SignalWatcher, map_signal, register_shutdown_signals};
 
     struct NotifyingBackend {
         inner: FakeCaptureBackend,
@@ -321,6 +329,61 @@ mod tests {
             .expect("SIGTERM should invoke on_close callback");
 
         watcher.stop();
+    }
+
+    #[test]
+    fn first_sigterm_arms_clean_exit_and_second_forces_exit() {
+        use std::io::Write;
+        use std::process::Command as ProcessCommand;
+
+        const CHILD_ENV: &str = "CLIPAZ_TEST_DOUBLE_SIGNAL_CHILD";
+        let sig = signal_hook::consts::SIGTERM;
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let close_requested = Arc::new(AtomicBool::new(false));
+            register_shutdown_signals(&[sig], &close_requested)
+                .expect("register_shutdown_signals should succeed");
+
+            // First SIGTERM must leave the process alive and set `close_requested`.
+            // SAFETY: `SIGTERM` is registered with `signal_hook` above.
+            assert_eq!(unsafe { libc::raise(sig) }, 0);
+            assert!(
+                close_requested.load(Ordering::SeqCst),
+                "first SIGTERM must arm close_requested"
+            );
+            println!("FIRST_SIGNAL_ARMED");
+            // Flush before the second signal calls `_exit` without flushing stdio.
+            let _ = std::io::stdout().flush();
+
+            // Second SIGTERM must immediately exit with `128 + sig`.
+            // SAFETY: `SIGTERM` is still registered with `signal_hook`.
+            let _ = unsafe { libc::raise(sig) };
+            std::process::exit(99);
+        }
+
+        let exe = std::env::current_exe().expect("resolve current test binary");
+        let output = ProcessCommand::new(exe)
+            .args([
+                "--exact",
+                "tests::first_sigterm_arms_clean_exit_and_second_forces_exit",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn child test process");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stdout.contains("FIRST_SIGNAL_ARMED"),
+            "first SIGTERM must leave process alive with flag armed; status={:?}, stdout={stdout:?}, stderr={stderr:?}",
+            output.status
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(128 + sig),
+            "second SIGTERM must force exit with 128 + SIGTERM; stdout={stdout:?}, stderr={stderr:?}"
+        );
     }
 
     #[test]
