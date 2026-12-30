@@ -1,0 +1,47 @@
+# clipaz
+
+A lightweight replay-buffer screen recorder for Windows and Linux. `clipaz` keeps a rolling in-memory buffer of the last 30 seconds (configurable) of your desktop and saves it to an `.mp4` clip on demand.
+
+## Requirements
+
+### Windows (Windows 10/11)
+
+- **FFmpeg 6.0 or newer** (required for `ddagrab` desktop capture).
+  1. Download a Windows build of FFmpeg (for example, from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) or [BtbN](https://github.com/BtbN/FFmpeg-Builds/releases), or install via `winget install Gyan.FFmpeg`).
+  2. Either place `ffmpeg.exe` in the same folder as `clipaz.exe` or add its `bin` folder to your system `PATH`.
+
+`clipaz` automatically probes hardware H.264 encoders (`h264_nvenc`, `h264_amf`, `h264_qsv`) and falls back to `libx264` if none is available.
+
+### Linux (KDE Wayland)
+
+- PipeWire + XDG Desktop Portal (ScreenCast)
+- GStreamer (`gst-launch-1.0`) with VA-API H.264 plugins (`pipewiresrc`, `vapostproc`, `vah264enc`, `h264parse`, `mpegtsmux`, `fdsink`)
+- `ffmpeg` on `PATH` (used to remux saved clips to `.mp4`)
+
+## Run
+
+### Windows
+
+1. Download `clipaz.exe` from the Windows GitHub Actions artifact (or build from source with `cargo build --release`).
+2. Make sure `ffmpeg.exe` is beside `clipaz.exe` or on `PATH`.
+3. Double-click `clipaz.exe`. Recording starts automatically.
+4. Minimize the window and play or work normally.
+5. Press **`Ctrl+F10`** (or click **Save clip**) to save the rolling buffer to `<Videos>\clipaz\clip_<timestamp>.mp4`. Windows plays a system confirmation sound on save and an error sound if saving fails.
+6. Adjust length, FPS, quality, monitor index, hotkey, or output folder in the window and click **Apply**. Settings are saved automatically across restarts.
+
+### Linux
+
+1. Build and run with `cargo run --release` (or run the compiled `clipaz` binary).
+2. Choose a screen in the system ScreenCast portal dialog.
+3. Click **Save clip** or trigger a save from a global desktop shortcut with:
+   ```sh
+   pkill -USR1 clipaz
+   ```
+
+## Known limits (v0.2)
+
+- No audio.
+- Changing settings, or Windows interrupting capture (lock screen, UAC prompts, resolution changes), empties the buffer.
+- Only monitors attached to the main graphics adapter can be recorded.
+- On Linux, the screen picker opens on every launch.
+- FFmpeg is a separate download.

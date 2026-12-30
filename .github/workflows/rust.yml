@@ -28,3 +28,13 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run tests
         run: cargo test --verbose
+      - name: Build release binary
+        if: runner.os == 'Windows'
+        run: cargo build --release
+      - name: Upload clipaz.exe artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipaz-windows
+          path: target/release/clipaz.exe
+          if-no-files-found: error
