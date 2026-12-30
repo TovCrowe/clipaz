@@ -27,7 +27,7 @@ A lightweight replay-buffer screen recorder for Windows and Linux. `clipaz` keep
    - From the latest passing run on the [Rust CI workflow](https://github.com/TovCrowe/clipaz/actions/workflows/rust.yml) under **Artifacts** (`clipaz-windows` — requires signing in to GitHub, downloads as a `.zip` containing `clipaz.exe`, and expires after GitHub's artifact retention period), or
    - Build from source with `cargo build --release`.
 2. Make sure `ffmpeg.exe` is beside `clipaz.exe` or on `PATH`.
-3. Double-click `clipaz.exe`. Recording starts automatically.
+3. Double-click `clipaz.exe`. Recording starts automatically. If Windows shows a SmartScreen warning (the exe is not signed), choose **More info → Run anyway**.
 4. Minimize the window and play or work normally.
 5. Press **`Ctrl+F10`** (or click **Save clip**) to save the rolling buffer to `<Videos>\clipaz\clip_<timestamp>.mp4`. Windows plays a system confirmation sound on save and an error sound if saving fails.
 6. Adjust length, FPS, quality, monitor index, hotkey, or output folder in the window and click **Apply**. Settings are saved automatically across restarts.

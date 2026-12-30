@@ -297,35 +297,48 @@ These run in the Windows CI job:
 
 ### Slice 11: Linux portal hotkey
 
+Planned follow-up: only this spec is part of the Slice 10 PR. The code gets its own branch and PR, and is not in the 0.2.0 release.
+
 At the end, Linux (KDE Wayland and other desktops supporting `org.freedesktop.portal.GlobalShortcuts`) has a built-in global save hotkey without requiring manual `pkill -USR1 clipaz` setup.
 
 **Tasks**
-- [ ] 11.1 Enable `global_shortcuts` on `ashpd` and implement `src/hotkey_linux.rs`
-- [ ] 11.2 Wire the portal hotkey watcher in `src/main.rs` and display/configure the shortcut in `src/gui.rs` on Linux
-- [ ] 11.3 Update `README.md` with Linux portal hotkey behaviour (keeping `SIGUSR1` documented as fallback)
+- [ ] 11.1 Install the desktop entry and register the app ID with the portal
+- [ ] 11.2 Enable `global_shortcuts` on `ashpd` and implement `src/hotkey_linux.rs`
+- [ ] 11.3 Wire the portal hotkey watcher in `src/main.rs` and display/configure the shortcut in `src/gui.rs` on Linux
+- [ ] 11.4 Update `README.md` with Linux portal hotkey behaviour and the desktop entry it installs (keeping `SIGUSR1` documented as fallback)
 
 **Spec**
 - `src/hotkey_linux.rs` opens an `org.freedesktop.portal.GlobalShortcuts` session on a dedicated background thread using `futures_lite::future::block_on` (never blocking the UI thread).
+- **App ID:** the portal stores shortcuts per app, and `xdg-desktop-portal` 1.21 and newer refuses a session without an app ID. A binary started from a terminal has none, or gets the terminal's, so clipaz registers `io.github.TovCrowe.clipaz` itself:
+  1. Write `io.github.TovCrowe.clipaz.desktop` to `$XDG_DATA_HOME/applications` (default `~/.local/share/applications`) if it is missing or its content differs. Registration fails without this file. `Exec` is the quoted absolute path of the running binary, because the portal ignores an entry whose program it cannot find.
+  2. Open a D-Bus connection used only by the hotkey, and call `ashpd::register_host_app_with_connection` on it before any other portal call. The portal fixes a connection's app ID at its first call, so sharing `ashpd`'s global connection would race with screen capture.
+  3. If registration fails, retry for up to 2 seconds, since the portal may not have noticed a new file yet. If it still fails, the status is `Unavailable`; never continue without the app ID.
+- The window's own app ID stays `clipaz`, because `eframe` uses it to find the saved settings. The desktop entry sets `StartupWMClass=clipaz` to match it.
 - The shortcut uses ID `"save-clip"`, description `"Save replay clip"`, and preferred trigger `"CTRL+F10"` (XDG Shortcuts syntax).
-- Startup calls `ListShortcuts` first. If `"save-clip"` is already registered in the session, it reuses the existing binding without calling `BindShortcuts` (avoiding a repeated portal dialog on every launch). Otherwise it calls `BindShortcuts`.
+- Every launch creates a session, subscribes to `Activated` and `ShortcutsChanged`, then calls `BindShortcuts` exactly once. The status comes from its response.
+- `ListShortcuts` is not used to skip binding: it also returns shortcuts from earlier sessions, which are not active until bound again. Rebinding does not repeat the dialog on KDE, which only asks about shortcut IDs it has not seen for this app ID, and it keeps a trigger the user has changed.
 - When the portal emits `Activated` for `"save-clip"`, the watcher sends `Command::Save` straight to the engine and never goes through the UI. Unknown shortcut IDs are ignored.
 - When the portal emits `ShortcutsChanged`, the watcher updates its shared `LinuxHotkeyStatus` and requests a UI repaint.
-- `LinuxHotkeyStatus` is one of `Binding`, `Bound { trigger: Option<String>, can_configure: bool }`, or `Unavailable(String)`. If the portal is absent, denied, or fails, startup still succeeds, status becomes `Unavailable`, and `SIGUSR1` continues to work.
+- `LinuxHotkeyStatus` is one of `Binding`, `Bound { trigger: Option<String>, can_configure: bool }`, or `Unavailable(String)`. If the portal is absent, registration or binding fails, or the user declines the dialog, startup still succeeds, status becomes `Unavailable`, and `SIGUSR1` continues to work.
 - In `src/gui.rs` on Linux, the Hotkey row displays the active trigger description (e.g. `Ctrl+F10`, or `Not set` when bound with an empty trigger) or the `Unavailable` fallback note. When `can_configure` is true (portal version >= 2), a **Configure…** button sends a non-blocking request to the background thread to call `ConfigureShortcuts`; on v1 portals, show a short hint to change it in System Settings.
 - Closing the window signals the watcher to stop and closes the portal session cleanly without hanging exit.
-- Pure helpers (`ensure_save_shortcut_bound`, `status_from_shortcuts`, `dispatch_activation`) take injectable closures / plain data so unit tests need no live D-Bus portal.
+- Helpers (`desktop_entry`, `start_shortcuts`, `status_from_shortcuts`, `dispatch_activation`) take injectable closures / plain data so unit tests need no live D-Bus portal.
 
 **Tests**
 These run in the Linux CI job:
-- `ensure_bound_reuses_existing_save_shortcut_without_rebinding`
-- `ensure_bound_calls_bind_when_save_shortcut_is_missing`
-- `ensure_bound_propagates_list_and_bind_errors`
+- `app_id_is_accepted_by_ashpd`
+- `desktop_entry_quotes_absolute_exec_path_and_sets_wm_class`
+- `start_registers_app_id_before_creating_session`
+- `start_does_not_create_session_when_registration_fails`
+- `start_binds_once_even_when_shortcut_was_bound_in_an_earlier_session`
+- `start_reports_unavailable_when_bind_fails`
 - `status_from_shortcuts_reports_bound_trigger_or_not_set`
 - `dispatch_activation_sends_save_only_for_save_clip_id`
 
 **Check on KDE Wayland**
 - [ ] Pressing the bound shortcut saves a clip while clipaz is minimised and another app or fullscreen game has focus
-- [ ] Restarting clipaz remembers the shortcut without popping up the bind dialog again
+- [ ] After restarting clipaz, pressing the shortcut still saves a clip, and the bind dialog does not appear again
+- [ ] Both checks above pass when clipaz is started with `cargo run --release` from a terminal, and System Settings lists the shortcut under clipaz, not the terminal
 - [ ] Clicking **Configure…** (or changing the shortcut in KDE System Settings) updates the displayed hotkey live
 - [ ] `pkill -USR1 clipaz` still saves as a fallback
 - [ ] Closing the window exits cleanly with no hanging background thread
