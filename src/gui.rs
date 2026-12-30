@@ -713,6 +713,40 @@ mod tests {
     }
 
     #[test]
+    fn apply_restarts_capture_when_any_single_capture_setting_changes() {
+        let base = Settings::default();
+        let drafts = [
+            Settings {
+                duration_secs: base.duration_secs + 1,
+                ..base.clone()
+            },
+            Settings {
+                fps: base.fps + 1,
+                ..base.clone()
+            },
+            Settings {
+                bitrate_mbps: base.bitrate_mbps + 1,
+                ..base.clone()
+            },
+            Settings {
+                monitor: base.monitor + 1,
+                ..base.clone()
+            },
+            Settings {
+                output_dir: base.output_dir.join("other"),
+                ..base.clone()
+            },
+        ];
+
+        for changed in drafts {
+            let mut applied = base.clone();
+            let mut draft = changed.clone();
+            let outcome = apply_settings_update(&mut applied, &mut draft, |_| Ok(()));
+            assert_eq!(outcome.restart_with, Some(changed));
+        }
+    }
+
+    #[test]
     fn apply_does_not_restart_capture_when_only_failed_hotkey_changed() {
         let mut applied = Settings::default();
         let mut draft = Settings {

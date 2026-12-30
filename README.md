@@ -44,7 +44,7 @@ A lightweight replay-buffer screen recorder for Windows and Linux. `clipaz` keep
 ## Known limits (v0.2)
 
 - No audio.
-- Changing capture settings, or Windows interrupting capture (lock screen, UAC prompts, resolution changes), empties the buffer.
+- Changing any setting except the hotkey, or Windows interrupting capture (lock screen, UAC prompts, resolution changes), empties the buffer.
 - Only monitors attached to the main graphics adapter can be recorded.
 - On Linux, the screen picker opens on every launch.
 - FFmpeg is a separate download.

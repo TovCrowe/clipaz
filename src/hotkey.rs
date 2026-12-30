@@ -13,7 +13,8 @@ use crate::engine::Command;
 /// `Ctrl`, `Alt`, or `Win` (`Shift` alone is not enough) so clipaz does not
 /// intercept everyday typing system-wide; standalone non-typing keys such as
 /// `F1`–`F24`, `PrintScreen`, `ScrollLock`, and `Pause` are allowed without a
-/// modifier. Empty strings and invalid chords return a short human-readable
+/// modifier. The Windows key may be written as `Win` or `Windows` as well as the
+/// names `global-hotkey` knows (such as `Super`). Empty strings and invalid chords return a short human-readable
 /// error suitable for display beside the Hotkey field.
 pub fn parse_hotkey(input: &str) -> Result<HotKey, String> {
     let trimmed = input.trim();
@@ -21,7 +22,7 @@ pub fn parse_hotkey(input: &str) -> Result<HotKey, String> {
         return Err("Hotkey cannot be empty".to_string());
     }
 
-    let hotkey = trimmed
+    let hotkey = normalize_win_modifier(trimmed)
         .parse::<HotKey>()
         .map_err(|err| format_parse_error(&err, trimmed))?;
 
@@ -30,6 +31,22 @@ pub fn parse_hotkey(input: &str) -> Result<HotKey, String> {
     }
 
     Ok(hotkey)
+}
+
+/// Rewrites `Win` and `Windows` tokens to `Super`, the name `global-hotkey` parses.
+fn normalize_win_modifier(chord: &str) -> String {
+    chord
+        .split('+')
+        .map(|token| {
+            let name = token.trim();
+            if name.eq_ignore_ascii_case("win") || name.eq_ignore_ascii_case("windows") {
+                "Super"
+            } else {
+                token
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 fn has_non_shift_modifier(mods: Modifiers) -> bool {
@@ -247,6 +264,18 @@ mod tests {
         assert_eq!(
             parse_hotkey("Super+S").expect("Super+S should parse"),
             HotKey::new(Some(Modifiers::META), Code::KeyS)
+        );
+    }
+
+    #[test]
+    fn parse_hotkey_accepts_win_and_windows_as_the_super_modifier() {
+        let expected = parse_hotkey("Super+S").expect("Super+S should parse");
+        for chord in ["Win+S", "win+s", "WINDOWS+S", " Win + S "] {
+            assert_eq!(parse_hotkey(chord), Ok(expected), "chord {chord:?}");
+        }
+        assert_eq!(
+            parse_hotkey("Ctrl+Win+F9").expect("Ctrl+Win+F9 should parse"),
+            HotKey::new(Some(Modifiers::CONTROL | Modifiers::META), Code::F9)
         );
     }
 

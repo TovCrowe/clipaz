@@ -230,7 +230,7 @@ At the end, clipaz is a GUI app on both systems and the CLI is gone.
 - Recording starts when the app opens.
 - Stop becomes Start when `Stopped` or `Failed`. Save clip is disabled when nothing is buffered.
 - `Failed` and `Reconnecting` show their reason in place of "Recording". A failed save shows its error where the file name goes.
-- Apply is enabled when something changed. It stores the settings and sends `Start`.
+- Apply is enabled when something changed. It stores the settings, and sends `Start` if anything other than the hotkey changed.
 - Closing the window closes it at once. `main` then sends `Quit` and waits for the engine, so nothing on screen freezes. It waits as long as a save needs. Only if capture is still `Starting` does it give up after 20 seconds, because an open Linux screen picker could block the engine forever.
 - On Linux, `SIGUSR1` sends `Save`. `SIGINT` and `SIGTERM` close the window, so `Ctrl+C`, `pkill` and logging out take the same clean exit.
 - Settings are stored through `eframe`. If they are missing or unreadable, defaults are used.
@@ -296,7 +296,7 @@ These run in the Windows CI job:
 
 Accepted for v0.2 and listed in the README:
 - No audio.
-- Changing settings, or Windows interrupting capture, empties the buffer.
+- Changing any setting except the hotkey, or Windows interrupting capture, empties the buffer.
 - Only monitors attached to the main graphics adapter can be recorded.
 - On Linux the screen picker opens on every launch.
 - FFmpeg is a separate download.
