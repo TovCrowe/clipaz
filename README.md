@@ -22,7 +22,10 @@ A lightweight replay-buffer screen recorder for Windows and Linux. `clipaz` keep
 
 ### Windows
 
-1. Download `clipaz.exe` from the Windows GitHub Actions artifact (or build from source with `cargo build --release`).
+1. Download `clipaz.exe`:
+   - From the latest [GitHub Release](https://github.com/TovCrowe/clipaz/releases) when available, or
+   - From the latest passing run on the [Rust CI workflow](https://github.com/TovCrowe/clipaz/actions/workflows/rust.yml) under **Artifacts** (`clipaz-windows` — requires signing in to GitHub, downloads as a `.zip` containing `clipaz.exe`, and expires after GitHub's artifact retention period), or
+   - Build from source with `cargo build --release`.
 2. Make sure `ffmpeg.exe` is beside `clipaz.exe` or on `PATH`.
 3. Double-click `clipaz.exe`. Recording starts automatically.
 4. Minimize the window and play or work normally.
@@ -41,7 +44,7 @@ A lightweight replay-buffer screen recorder for Windows and Linux. `clipaz` keep
 ## Known limits (v0.2)
 
 - No audio.
-- Changing settings, or Windows interrupting capture (lock screen, UAC prompts, resolution changes), empties the buffer.
+- Changing capture settings, or Windows interrupting capture (lock screen, UAC prompts, resolution changes), empties the buffer.
 - Only monitors attached to the main graphics adapter can be recorded.
 - On Linux, the screen picker opens on every launch.
 - FFmpeg is a separate download.

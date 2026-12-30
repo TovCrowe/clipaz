@@ -1,6 +1,6 @@
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::mpsc;
 
-use global_hotkey::hotkey::{HotKey, HotKeyParseError};
+use global_hotkey::hotkey::{Code, HotKey, HotKeyParseError, Modifiers};
 use global_hotkey::{
     Error as GlobalHotKeyError, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
 };
@@ -9,17 +9,64 @@ use crate::engine::Command;
 
 /// Parses a user-entered hotkey chord (such as `"Ctrl+F10"`) into a [`HotKey`].
 ///
-/// Leading and trailing whitespace is ignored. Empty strings and invalid chords
-/// return a short human-readable error suitable for display beside the Hotkey field.
+/// Leading and trailing whitespace is ignored. Ordinary typing keys require
+/// `Ctrl`, `Alt`, or `Win` (`Shift` alone is not enough) so clipaz does not
+/// intercept everyday typing system-wide; standalone non-typing keys such as
+/// `F1`–`F24`, `PrintScreen`, `ScrollLock`, and `Pause` are allowed without a
+/// modifier. Empty strings and invalid chords return a short human-readable
+/// error suitable for display beside the Hotkey field.
 pub fn parse_hotkey(input: &str) -> Result<HotKey, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("Hotkey cannot be empty".to_string());
     }
 
-    trimmed
+    let hotkey = trimmed
         .parse::<HotKey>()
-        .map_err(|err| format_parse_error(&err, trimmed))
+        .map_err(|err| format_parse_error(&err, trimmed))?;
+
+    if !has_non_shift_modifier(hotkey.mods) && !is_standalone_hotkey_key(hotkey.key) {
+        return Err("Add Ctrl, Alt, or Win (or use a function key like F9)".to_string());
+    }
+
+    Ok(hotkey)
+}
+
+fn has_non_shift_modifier(mods: Modifiers) -> bool {
+    mods.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META)
+}
+
+fn is_standalone_hotkey_key(code: Code) -> bool {
+    matches!(
+        code,
+        Code::F1
+            | Code::F2
+            | Code::F3
+            | Code::F4
+            | Code::F5
+            | Code::F6
+            | Code::F7
+            | Code::F8
+            | Code::F9
+            | Code::F10
+            | Code::F11
+            | Code::F12
+            | Code::F13
+            | Code::F14
+            | Code::F15
+            | Code::F16
+            | Code::F17
+            | Code::F18
+            | Code::F19
+            | Code::F20
+            | Code::F21
+            | Code::F22
+            | Code::F23
+            | Code::F24
+            | Code::PrintScreen
+            | Code::ScrollLock
+            | Code::Pause
+    )
 }
 
 fn format_parse_error(err: &HotKeyParseError, input: &str) -> String {
@@ -57,21 +104,21 @@ pub fn rebind<R, U>(
     new_hotkey: &str,
     mut register: R,
     mut unregister: U,
-) -> Result<HotKey, String>
+) -> Result<(), String>
 where
     R: FnMut(HotKey) -> Result<(), String>,
     U: FnMut(HotKey) -> Result<(), String>,
 {
     let next = parse_hotkey(new_hotkey)?;
     if *current == Some(next) {
-        return Ok(next);
+        return Ok(());
     }
 
     register(next)?;
     if let Some(old) = current.replace(next) {
         let _ = unregister(old);
     }
-    Ok(next)
+    Ok(())
 }
 
 /// Installs the process-wide `global-hotkey` event handler that sends
@@ -79,11 +126,13 @@ where
 /// rendering so saves work while minimized or behind fullscreen games.
 ///
 /// Only [`HotKeyState::Pressed`] events trigger a save; releases are ignored.
+///
+/// Because `global-hotkey` stores the handler in a process-wide `OnceCell`,
+/// only the first call in a process takes effect and subsequent calls are
+/// silently ignored.
 pub fn install_event_handler(engine_tx: mpsc::Sender<Command>) {
-    let tx = Mutex::new(engine_tx);
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-        let sender = tx.lock().unwrap_or_else(PoisonError::into_inner);
-        dispatch_hotkey_event(event, &sender);
+        dispatch_hotkey_event(event, &engine_tx);
     }));
 }
 
@@ -119,7 +168,7 @@ impl HotkeyController {
 
     /// Rebinds the global save hotkey to `new_hotkey`, keeping any previously
     /// registered hotkey active if parsing or OS registration fails.
-    pub fn rebind(&mut self, new_hotkey: &str) -> Result<HotKey, String> {
+    pub fn rebind(&mut self, new_hotkey: &str) -> Result<(), String> {
         let trimmed = new_hotkey.trim();
         let manager = &self.manager;
         rebind(
@@ -146,20 +195,85 @@ impl Drop for HotkeyController {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::io;
     use std::sync::mpsc;
 
     use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-    use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
+    use global_hotkey::{Error as GlobalHotKeyError, GlobalHotKeyEvent, HotKeyState};
 
     use crate::engine::Command;
     use crate::settings::DEFAULT_HOTKEY;
 
-    use super::{dispatch_hotkey_event, parse_hotkey, rebind};
+    use super::{dispatch_hotkey_event, format_register_error, parse_hotkey, rebind};
 
     #[test]
     fn default_hotkey_is_valid() {
         let parsed = parse_hotkey(DEFAULT_HOTKEY).expect("default hotkey should parse");
         assert_eq!(parsed, HotKey::new(Some(Modifiers::CONTROL), Code::F10));
+    }
+
+    #[test]
+    fn parse_hotkey_rejects_unmodified_or_shift_only_typing_keys() {
+        for unsafe_key in ["S", "Shift+S", "Space", "Enter", "Shift+Space"] {
+            assert!(
+                parse_hotkey(unsafe_key).is_err(),
+                "hotkey {unsafe_key:?} should require Ctrl, Alt, or Win"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_hotkey_accepts_function_keys_and_modified_typing_keys() {
+        assert_eq!(
+            parse_hotkey("F9").expect("F9 should parse"),
+            HotKey::new(None, Code::F9)
+        );
+        assert_eq!(
+            parse_hotkey("Shift+F9").expect("Shift+F9 should parse"),
+            HotKey::new(Some(Modifiers::SHIFT), Code::F9)
+        );
+        assert_eq!(
+            parse_hotkey("PrintScreen").expect("PrintScreen should parse"),
+            HotKey::new(None, Code::PrintScreen)
+        );
+        assert_eq!(
+            parse_hotkey("Ctrl+S").expect("Ctrl+S should parse"),
+            HotKey::new(Some(Modifiers::CONTROL), Code::KeyS)
+        );
+        assert_eq!(
+            parse_hotkey("Alt+S").expect("Alt+S should parse"),
+            HotKey::new(Some(Modifiers::ALT), Code::KeyS)
+        );
+        assert_eq!(
+            parse_hotkey("Super+S").expect("Super+S should parse"),
+            HotKey::new(Some(Modifiers::META), Code::KeyS)
+        );
+    }
+
+    #[test]
+    fn format_register_error_reports_already_in_use_and_os_errors() {
+        let hotkey = parse_hotkey("Alt+F10").expect("hotkey should parse");
+        assert_eq!(
+            format_register_error(&GlobalHotKeyError::AlreadyRegistered(hotkey), "Alt+F10"),
+            "\"Alt+F10\" is already in use"
+        );
+        assert_eq!(
+            format_register_error(
+                &GlobalHotKeyError::FailedToRegister("denied".to_string()),
+                "Alt+F10",
+            ),
+            "Could not register \"Alt+F10\": denied"
+        );
+        assert_eq!(
+            format_register_error(
+                &GlobalHotKeyError::OsError(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "access denied",
+                )),
+                "Alt+F10",
+            ),
+            "Could not register \"Alt+F10\": access denied"
+        );
     }
 
     #[test]
@@ -182,7 +296,7 @@ mod tests {
             },
         );
 
-        assert_eq!(result, Ok(expected_new));
+        assert_eq!(result, Ok(()));
         assert_eq!(current, Some(expected_new));
         assert_eq!(
             *ops.borrow(),
@@ -197,7 +311,7 @@ mod tests {
         let mut register_calls = 0usize;
         let mut unregister_calls = 0usize;
 
-        for invalid in ["NotAKey", "", "   ", "Ctrl+", "Ctrl+Shift"] {
+        for invalid in ["NotAKey", "", "   ", "Ctrl+", "Ctrl+Shift", "S", "Shift+S"] {
             let result = rebind(
                 &mut current,
                 invalid,
@@ -272,7 +386,7 @@ mod tests {
             },
         );
 
-        assert_eq!(result, Ok(expected));
+        assert_eq!(result, Ok(()));
         assert_eq!(current, Some(expected));
         assert_eq!(registered, vec![expected]);
         assert_eq!(unregister_calls, 0);
@@ -298,7 +412,7 @@ mod tests {
             },
         );
 
-        assert_eq!(result, Ok(old));
+        assert_eq!(result, Ok(()));
         assert_eq!(current, Some(old));
         assert_eq!(register_calls, 0);
         assert_eq!(unregister_calls, 0);

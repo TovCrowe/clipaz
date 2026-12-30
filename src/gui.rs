@@ -93,7 +93,7 @@ impl ClipazGui {
         #[cfg(target_os = "windows")]
         let (hotkey_controller, hotkey_error) = match HotkeyController::new() {
             Ok(mut controller) => match controller.rebind(&settings.hotkey) {
-                Ok(_) => (Some(controller), None),
+                Ok(()) => (Some(controller), None),
                 Err(err) => (Some(controller), Some(err)),
             },
             Err(err) => (None, Some(err)),
@@ -378,17 +378,30 @@ where
         }
     };
 
-    let restart_with = if next != *applied {
-        *applied = next.clone();
-        Some(next)
-    } else {
-        None
-    };
+    let needs_restart = capture_settings_differ(applied, &next);
+    *applied = next.clone();
+    let restart_with = needs_restart.then_some(next);
 
     ApplyOutcome {
         restart_with,
         hotkey_error,
     }
+}
+
+fn capture_settings_differ(a: &Settings, b: &Settings) -> bool {
+    let Settings {
+        duration_secs,
+        fps,
+        bitrate_mbps,
+        monitor,
+        output_dir,
+        hotkey: _,
+    } = a;
+    *duration_secs != b.duration_secs
+        || *fps != b.fps
+        || *bitrate_mbps != b.bitrate_mbps
+        || *monitor != b.monitor
+        || *output_dir != b.output_dir
 }
 
 #[cfg(target_os = "windows")]
@@ -400,7 +413,7 @@ fn rebind_controller(
         Some(ctrl) => ctrl,
         None => controller.insert(HotkeyController::new()?),
     };
-    ctrl.rebind(hotkey).map(|_| ())
+    ctrl.rebind(hotkey)
 }
 
 impl eframe::App for ClipazGui {
@@ -718,5 +731,44 @@ mod tests {
         assert_eq!(outcome.restart_with, None);
         assert_eq!(applied.hotkey, "Ctrl+F10");
         assert_eq!(draft.hotkey, "NotAKey");
+    }
+
+    #[test]
+    fn apply_updates_hotkey_without_restarting_capture_when_only_hotkey_changed() {
+        let mut applied = Settings::default();
+        let mut draft = Settings {
+            hotkey: "  Ctrl+Shift+F9  ".to_string(),
+            ..applied.clone()
+        };
+
+        let mut received_hotkey = None;
+        let outcome = apply_settings_update(&mut applied, &mut draft, |hk| {
+            received_hotkey = Some(hk.to_string());
+            Ok(())
+        });
+
+        assert_eq!(received_hotkey.as_deref(), Some("Ctrl+Shift+F9"));
+        assert_eq!(outcome.hotkey_error, None);
+        assert_eq!(outcome.restart_with, None);
+        assert_eq!(applied.hotkey, "Ctrl+Shift+F9");
+        assert_eq!(draft, applied);
+    }
+
+    #[test]
+    fn apply_does_not_restart_capture_when_rebind_succeeds_with_unchanged_settings() {
+        let mut applied = Settings::default();
+        let mut draft = applied.clone();
+
+        let mut rebind_calls = 0usize;
+        let outcome = apply_settings_update(&mut applied, &mut draft, |hk| {
+            rebind_calls += 1;
+            assert_eq!(hk, "Ctrl+F10");
+            Ok(())
+        });
+
+        assert_eq!(rebind_calls, 1);
+        assert_eq!(outcome.hotkey_error, None);
+        assert_eq!(outcome.restart_with, None);
+        assert_eq!(draft, applied);
     }
 }
