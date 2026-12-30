@@ -13,7 +13,7 @@ serde = { version = "1", features = ["derive"] }
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"] }
 futures-lite = "2"
 libc = "0.2"
-signal-hook = "0.3"
+signal-hook = "0.4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 global-hotkey = "0.11"
