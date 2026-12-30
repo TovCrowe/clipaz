@@ -8,6 +8,8 @@ use std::thread;
 use eframe::egui;
 
 use crate::engine::{Command, State, Status};
+#[cfg(target_os = "windows")]
+use crate::hotkey::HotkeyController;
 use crate::settings::{
     BITRATE_MBPS_RANGE, DURATION_SECS_RANGE, FPS_RANGE, MONITOR_RANGE, Settings,
 };
@@ -72,11 +74,15 @@ pub struct ClipazGui {
     draft_settings: Settings,
     close_requested: Arc<AtomicBool>,
     folder_picker_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
+    #[cfg(target_os = "windows")]
+    hotkey_controller: Option<HotkeyController>,
+    hotkey_error: Option<String>,
 }
 
 impl ClipazGui {
     /// Creates the GUI from `eframe`'s [`CreationContext`], restores persisted
-    /// [`Settings`], and immediately instructs the engine to start recording.
+    /// [`Settings`], registers the global hotkey on Windows, and immediately
+    /// instructs the engine to start recording.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         engine_tx: mpsc::Sender<Command>,
@@ -84,6 +90,17 @@ impl ClipazGui {
         close_requested: Arc<AtomicBool>,
     ) -> Self {
         let settings = load_settings(cc.storage);
+        #[cfg(target_os = "windows")]
+        let (hotkey_controller, hotkey_error) = match HotkeyController::new() {
+            Ok(mut controller) => match controller.rebind(&settings.hotkey) {
+                Ok(()) => (Some(controller), None),
+                Err(err) => (Some(controller), Some(err)),
+            },
+            Err(err) => (None, Some(err)),
+        };
+        #[cfg(not(target_os = "windows"))]
+        let hotkey_error = None;
+
         if !close_requested.load(Ordering::Acquire) {
             let _ = engine_tx.send(Command::Start(settings.clone()));
         }
@@ -95,6 +112,23 @@ impl ClipazGui {
             draft_settings: settings,
             close_requested,
             folder_picker_rx: None,
+            #[cfg(target_os = "windows")]
+            hotkey_controller,
+            hotkey_error,
+        }
+    }
+
+    fn needs_hotkey_rebind(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            !self
+                .hotkey_controller
+                .as_ref()
+                .is_some_and(HotkeyController::is_registered)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
         }
     }
 
@@ -221,10 +255,22 @@ impl ClipazGui {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Hotkey");
-                ui.add(
+                let hotkey_response = ui.add(
                     egui::TextEdit::singleline(&mut self.draft_settings.hotkey)
                         .desired_width(140.0),
                 );
+                if hotkey_response.changed() && !self.needs_hotkey_rebind() {
+                    self.hotkey_error = None;
+                }
+                if let Some(err) = &self.hotkey_error {
+                    let preview = truncate_error_preview(err);
+                    let response = ui.add(
+                        egui::Label::new(egui::RichText::new(&preview).color(COLOR_FAILED)).wrap(),
+                    );
+                    if preview != err.trim() {
+                        response.on_hover_text(err);
+                    }
+                }
             });
         }
 
@@ -266,24 +312,108 @@ impl ClipazGui {
                 open_folder(self.applied_settings.output_dir.clone());
             }
 
-            let has_changes = self.draft_settings != self.applied_settings;
+            let has_changes =
+                self.draft_settings != self.applied_settings || self.needs_hotkey_rebind();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(has_changes, egui::Button::new("Apply"))
                     .clicked()
                 {
-                    let next = self.draft_settings.clone().clamped();
-                    self.draft_settings = next.clone();
-                    self.applied_settings = next.clone();
+                    let outcome = {
+                        #[cfg(target_os = "windows")]
+                        let rebind = |hk: &str| rebind_controller(&mut self.hotkey_controller, hk);
+                        #[cfg(not(target_os = "windows"))]
+                        let rebind = |_hk: &str| Ok(());
+                        apply_settings_update(
+                            &mut self.applied_settings,
+                            &mut self.draft_settings,
+                            rebind,
+                        )
+                    };
+                    self.hotkey_error = outcome.hotkey_error;
                     if let Some(storage) = frame.storage_mut() {
                         save_settings(storage, &self.applied_settings);
                         storage.flush();
                     }
-                    self.send_command(Command::Start(next));
+                    if let Some(next) = outcome.restart_with {
+                        self.send_command(Command::Start(next));
+                    }
                 }
             });
         });
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ApplyOutcome {
+    restart_with: Option<Settings>,
+    hotkey_error: Option<String>,
+}
+
+fn apply_settings_update<F>(
+    applied: &mut Settings,
+    draft: &mut Settings,
+    rebind_hotkey: F,
+) -> ApplyOutcome
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    let mut next = draft.clone().clamped();
+    let trimmed_hotkey = next.hotkey.trim().to_string();
+
+    let hotkey_error = match rebind_hotkey(&trimmed_hotkey) {
+        Ok(()) => {
+            next.hotkey = trimmed_hotkey;
+            *draft = next.clone();
+            None
+        }
+        Err(err) => {
+            // Keep the old hotkey in applied/persisted settings while preserving
+            // what the user typed in the draft text box beside the error message.
+            let typed_hotkey = draft.hotkey.clone();
+            next.hotkey = applied.hotkey.clone();
+            *draft = next.clone();
+            draft.hotkey = typed_hotkey;
+            Some(err)
+        }
+    };
+
+    let needs_restart = capture_settings_differ(applied, &next);
+    *applied = next.clone();
+    let restart_with = needs_restart.then_some(next);
+
+    ApplyOutcome {
+        restart_with,
+        hotkey_error,
+    }
+}
+
+fn capture_settings_differ(a: &Settings, b: &Settings) -> bool {
+    let Settings {
+        duration_secs,
+        fps,
+        bitrate_mbps,
+        monitor,
+        output_dir,
+        hotkey: _,
+    } = a;
+    *duration_secs != b.duration_secs
+        || *fps != b.fps
+        || *bitrate_mbps != b.bitrate_mbps
+        || *monitor != b.monitor
+        || *output_dir != b.output_dir
+}
+
+#[cfg(target_os = "windows")]
+fn rebind_controller(
+    controller: &mut Option<HotkeyController>,
+    hotkey: &str,
+) -> Result<(), String> {
+    let ctrl = match controller {
+        Some(ctrl) => ctrl,
+        None => controller.insert(HotkeyController::new()?),
+    };
+    ctrl.rebind(hotkey)
 }
 
 impl eframe::App for ClipazGui {
@@ -529,5 +659,150 @@ mod tests {
         let preview = truncate_error_preview(&long_unicode);
         assert!(preview.ends_with('…'));
         assert!(preview.chars().count() <= 181);
+    }
+
+    #[test]
+    fn apply_updates_all_settings_and_trims_hotkey_when_rebind_succeeds() {
+        let mut applied = Settings::default();
+        let mut draft = Settings {
+            duration_secs: 60,
+            hotkey: "  Ctrl+Shift+F9  ".to_string(),
+            ..applied.clone()
+        };
+
+        let mut received_hotkey = None;
+        let outcome = apply_settings_update(&mut applied, &mut draft, |hk| {
+            received_hotkey = Some(hk.to_string());
+            Ok(())
+        });
+
+        assert_eq!(received_hotkey.as_deref(), Some("Ctrl+Shift+F9"));
+        assert_eq!(outcome.hotkey_error, None);
+        assert_eq!(outcome.restart_with.as_ref(), Some(&applied));
+        assert_eq!(applied.duration_secs, 60);
+        assert_eq!(applied.hotkey, "Ctrl+Shift+F9");
+        assert_eq!(draft, applied);
+    }
+
+    #[test]
+    fn apply_keeps_old_hotkey_but_applies_other_changes_when_rebind_fails() {
+        let mut applied = Settings::default();
+        let mut draft = Settings {
+            duration_secs: 90,
+            fps: 120,
+            hotkey: "Alt+F10".to_string(),
+            ..applied.clone()
+        };
+
+        let outcome = apply_settings_update(&mut applied, &mut draft, |_| {
+            Err("\"Alt+F10\" is already in use".to_string())
+        });
+
+        assert_eq!(
+            outcome.hotkey_error,
+            Some("\"Alt+F10\" is already in use".to_string())
+        );
+        assert_eq!(applied.duration_secs, 90);
+        assert_eq!(applied.fps, 120);
+        assert_eq!(applied.hotkey, "Ctrl+F10");
+        assert_eq!(outcome.restart_with.as_ref(), Some(&applied));
+        // Draft keeps the typed hotkey beside the error while syncing applied fields.
+        assert_eq!(draft.duration_secs, 90);
+        assert_eq!(draft.fps, 120);
+        assert_eq!(draft.hotkey, "Alt+F10");
+    }
+
+    #[test]
+    fn apply_restarts_capture_when_any_single_capture_setting_changes() {
+        let base = Settings::default();
+        let drafts = [
+            Settings {
+                duration_secs: base.duration_secs + 1,
+                ..base.clone()
+            },
+            Settings {
+                fps: base.fps + 1,
+                ..base.clone()
+            },
+            Settings {
+                bitrate_mbps: base.bitrate_mbps + 1,
+                ..base.clone()
+            },
+            Settings {
+                monitor: base.monitor + 1,
+                ..base.clone()
+            },
+            Settings {
+                output_dir: base.output_dir.join("other"),
+                ..base.clone()
+            },
+        ];
+
+        for changed in drafts {
+            let mut applied = base.clone();
+            let mut draft = changed.clone();
+            let outcome = apply_settings_update(&mut applied, &mut draft, |_| Ok(()));
+            assert_eq!(outcome.restart_with, Some(changed));
+        }
+    }
+
+    #[test]
+    fn apply_does_not_restart_capture_when_only_failed_hotkey_changed() {
+        let mut applied = Settings::default();
+        let mut draft = Settings {
+            hotkey: "NotAKey".to_string(),
+            ..applied.clone()
+        };
+
+        let outcome = apply_settings_update(&mut applied, &mut draft, |_| {
+            Err("Unknown key \"NotAKey\"".to_string())
+        });
+
+        assert_eq!(
+            outcome.hotkey_error,
+            Some("Unknown key \"NotAKey\"".to_string())
+        );
+        assert_eq!(outcome.restart_with, None);
+        assert_eq!(applied.hotkey, "Ctrl+F10");
+        assert_eq!(draft.hotkey, "NotAKey");
+    }
+
+    #[test]
+    fn apply_updates_hotkey_without_restarting_capture_when_only_hotkey_changed() {
+        let mut applied = Settings::default();
+        let mut draft = Settings {
+            hotkey: "  Ctrl+Shift+F9  ".to_string(),
+            ..applied.clone()
+        };
+
+        let mut received_hotkey = None;
+        let outcome = apply_settings_update(&mut applied, &mut draft, |hk| {
+            received_hotkey = Some(hk.to_string());
+            Ok(())
+        });
+
+        assert_eq!(received_hotkey.as_deref(), Some("Ctrl+Shift+F9"));
+        assert_eq!(outcome.hotkey_error, None);
+        assert_eq!(outcome.restart_with, None);
+        assert_eq!(applied.hotkey, "Ctrl+Shift+F9");
+        assert_eq!(draft, applied);
+    }
+
+    #[test]
+    fn apply_does_not_restart_capture_when_rebind_succeeds_with_unchanged_settings() {
+        let mut applied = Settings::default();
+        let mut draft = applied.clone();
+
+        let mut rebind_calls = 0usize;
+        let outcome = apply_settings_update(&mut applied, &mut draft, |hk| {
+            rebind_calls += 1;
+            assert_eq!(hk, "Ctrl+F10");
+            Ok(())
+        });
+
+        assert_eq!(rebind_calls, 1);
+        assert_eq!(outcome.hotkey_error, None);
+        assert_eq!(outcome.restart_with, None);
+        assert_eq!(draft, applied);
     }
 }

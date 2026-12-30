@@ -5,6 +5,8 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod gui;
+#[cfg(target_os = "windows")]
+pub mod hotkey;
 pub mod saver;
 pub mod settings;
 

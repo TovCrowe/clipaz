@@ -158,13 +158,46 @@ fn register_shutdown_signals(
     Ok(())
 }
 
+/// Plays a Windows system sound on save success or failure.
+///
+/// No-op on non-Windows platforms and for [`Event::Changed`].
+fn play_event_sound(event: Event) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(sound) = sound_for_event(event) {
+            // SAFETY: `MessageBeep` is a stateless Win32 API that queues an
+            // asynchronous system sound for any valid `MESSAGEBOX_STYLE` flag
+            // and is safe to call from any thread with no pointer preconditions.
+            unsafe {
+                windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(sound);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = event;
+}
+
+#[cfg(target_os = "windows")]
+fn sound_for_event(
+    event: Event,
+) -> Option<windows_sys::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_ICONHAND};
+
+    match event {
+        Event::Saved => Some(MB_ICONASTERISK),
+        Event::SaveFailed => Some(MB_ICONHAND),
+        Event::Changed => None,
+    }
+}
+
 fn main() -> ExitCode {
     let egui_ctx_slot: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let repaint_ctx = Arc::clone(&egui_ctx_slot);
 
     let mut engine = match EngineHandle::spawn(
         start_capture_app,
-        move |_event: Event| {
+        move |event: Event| {
+            play_event_sound(event);
             if let Some(ctx) = repaint_ctx.get() {
                 ctx.request_repaint();
             }
@@ -177,6 +210,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    #[cfg(target_os = "windows")]
+    clipaz::hotkey::install_event_handler(engine.sender());
 
     let close_requested = Arc::new(AtomicBool::new(false));
 
@@ -514,5 +550,21 @@ mod tests {
 
         assert_eq!(saver.save_calls.load(Ordering::Acquire), 2);
         assert!(stopped.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use clipaz::engine::Event;
+
+    use super::sound_for_event;
+
+    #[test]
+    fn save_and_failure_use_distinct_windows_sounds() {
+        let saved = sound_for_event(Event::Saved).expect("Saved should map to a system sound");
+        let failed =
+            sound_for_event(Event::SaveFailed).expect("SaveFailed should map to a system sound");
+        assert_ne!(saved, failed);
+        assert_eq!(sound_for_event(Event::Changed), None);
     }
 }
