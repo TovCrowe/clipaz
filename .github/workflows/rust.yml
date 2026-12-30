@@ -22,7 +22,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Ensure rustfmt and clippy are installed
         run: rustup component add rustfmt clippy
       - name: Check formatting
@@ -36,7 +36,7 @@ jobs:
         run: cargo build --release
       - name: Upload clipaz.exe artifact
         if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: clipaz-windows
           path: target/release/clipaz.exe
