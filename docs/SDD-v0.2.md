@@ -1,6 +1,6 @@
 # clipaz v0.2: GUI and Windows
 
-> **Status:** Completed (slices 7–11, merged). Follows the v0.1 MVP (slices 0–6, merged); succeeded by [v0.3](SDD-v0.3.md).
+> **Status:** Completed (slices 7–11, merged). Follows the v0.1 MVP (slices 0–6, merged); succeeded by [v0.3](SDD-v0.3.md). All implementation tasks below are merged; manual desktop check boxes were not tracked in-file.
 
 v0.1 is a Linux command-line replay buffer. v0.2 turns it into a windowed app that also runs on Windows.
 
@@ -77,10 +77,10 @@ Each slice is one branch and one PR, written test-first, and leaves a working ap
 At the end, the existing CLI records and saves clips on Windows.
 
 **Tasks**
-- [ ] 7.1 Run CI on `ubuntu-latest` and `windows-latest` with the checks from rule 3
-- [ ] 7.2 Implement `build_args`, `probe_args`, `pick_encoder` and `WindowsCapture`
-- [ ] 7.3 Use `WindowsCapture` in `main.rs` on Windows, always with monitor 0 (choosing one comes with the window)
-- [ ] 7.4 Point the review rubric at this file instead of `SDD.md`, and at its **Spec**, **Tests** and **Check** sections
+- [x] 7.1 Run CI on `ubuntu-latest` and `windows-latest` with the checks from rule 3
+- [x] 7.2 Implement `build_args`, `probe_args`, `pick_encoder` and `WindowsCapture`
+- [x] 7.3 Use `WindowsCapture` in `main.rs` on Windows, always with monitor 0 (choosing one comes with the window)
+- [x] 7.4 Point the review rubric at this file instead of `SDD.md`, and at its **Spec**, **Tests** and **Check** sections
 
 **Spec**
 
@@ -132,9 +132,9 @@ Requires FFmpeg 6.0 or newer, the first version with `ddagrab`.
 At the end, all app behaviour exists and is tested without a window.
 
 **Tasks**
-- [ ] 8.1 Add `Settings` and `to_config`
-- [ ] 8.2 Add `App::is_capturing()`: false once the reader thread has ended, for any reason
-- [ ] 8.3 Implement the engine
+- [x] 8.1 Add `Settings` and `to_config`
+- [x] 8.2 Add `App::is_capturing()`: false once the reader thread has ended, for any reason
+- [x] 8.3 Implement the engine
 
 **Spec**
 
@@ -206,9 +206,9 @@ Reconnecting is required, not a nicety: `ddagrab` exits whenever Windows takes t
 At the end, clipaz is a GUI app on both systems and the CLI is gone.
 
 **Tasks**
-- [ ] 9.1 Implement `gui.rs`
-- [ ] 9.2 Reduce `main.rs`, keep the Linux signal watcher, and delete `cli.rs`
-- [ ] 9.3 Set `windows_subsystem = "windows"`, and `CREATE_NO_WINDOW` on every child process (capture, encoder probe, save)
+- [x] 9.1 Implement `gui.rs`
+- [x] 9.2 Reduce `main.rs`, keep the Linux signal watcher, and delete `cli.rs`
+- [x] 9.3 Set `windows_subsystem = "windows"`, and `CREATE_NO_WINDOW` on every child process (capture, encoder probe, save)
 
 **Spec**
 
@@ -268,10 +268,10 @@ The window holds no logic worth unit testing; behaviour is covered in slice 8.
 At the end, v0.2.0 can be handed to someone else.
 
 **Tasks**
-- [ ] 10.1 Register the hotkey and send `Save` when it is pressed
-- [ ] 10.2 Play a Windows system sound on save, and a different one on failure
-- [ ] 10.3 Upload `clipaz.exe` from the Windows CI job
-- [ ] 10.4 Write a short `README.md` (install FFmpeg, run, known limits) and set the version to 0.2.0
+- [x] 10.1 Register the hotkey and send `Save` when it is pressed
+- [x] 10.2 Play a Windows system sound on save, and a different one on failure
+- [x] 10.3 Upload `clipaz.exe` from the Windows CI job
+- [x] 10.4 Write a short `README.md` (install FFmpeg, run, known limits) and set the version to 0.2.0
 
 **Spec**
 - `global-hotkey` parses the text field and registers the key. Create its manager on the UI thread, because it needs that thread's Windows event loop. That loop should keep running while the window is minimised; if the check below shows otherwise, move the manager to its own thread with a small message loop.
@@ -302,10 +302,10 @@ Planned follow-up: only this spec is part of the Slice 10 PR. The code gets its 
 At the end, Linux (KDE Wayland and other desktops supporting `org.freedesktop.portal.GlobalShortcuts`) has a built-in global save hotkey without requiring manual `pkill -USR1 clipaz` setup.
 
 **Tasks**
-- [ ] 11.1 Install the desktop entry and register the app ID with the portal
-- [ ] 11.2 Enable `global_shortcuts` on `ashpd` and implement `src/hotkey_linux.rs`
-- [ ] 11.3 Wire the portal hotkey watcher in `src/main.rs` and display/configure the shortcut in `src/gui.rs` on Linux
-- [ ] 11.4 Update `README.md` with Linux portal hotkey behaviour and the desktop entry it installs (keeping `SIGUSR1` documented as fallback)
+- [x] 11.1 Install the desktop entry and register the app ID with the portal
+- [x] 11.2 Enable `global_shortcuts` on `ashpd` and implement `src/hotkey_linux.rs`
+- [x] 11.3 Wire the portal hotkey watcher in `src/main.rs` and display/configure the shortcut in `src/gui.rs` on Linux
+- [x] 11.4 Update `README.md` with Linux portal hotkey behaviour and the desktop entry it installs (keeping `SIGUSR1` documented as fallback)
 
 **Spec**
 - `src/hotkey_linux.rs` opens an `org.freedesktop.portal.GlobalShortcuts` session on a dedicated background thread using `futures_lite::future::block_on` (never blocking the UI thread).
