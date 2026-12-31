@@ -1,6 +1,6 @@
 # clipaz v0.2: GUI and Windows
 
-> **Status:** Active. Follows the v0.1 MVP (slices 0–6, merged).
+> **Status:** Completed (slices 7–11, merged). Follows the v0.1 MVP (slices 0–6, merged); succeeded by [v0.3](SDD-v0.3.md).
 
 v0.1 is a Linux command-line replay buffer. v0.2 turns it into a windowed app that also runs on Windows.
 
