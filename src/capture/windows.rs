@@ -24,7 +24,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum trailing bytes read from the `ffmpeg` stderr log when extracting the last error line.
 const MAX_LOG_TAIL_BYTES: u64 = 64 * 1024;
 
-/// Cached encoder selected for the default `ffmpeg` binary, kept until the process exits.
+/// Cached encoder selected for the process's resolved `ffmpeg` binary, kept until the process exits.
 static CACHED_ENCODER: OnceLock<&'static str> = OnceLock::new();
 
 /// Builds the `ffmpeg` arguments for capturing a Windows desktop monitor via `ddagrab`
@@ -219,9 +219,10 @@ pub(crate) fn run_probe_command(
     Ok(result)
 }
 
-fn missing_ffmpeg_error(detail: impl fmt::Display) -> ClipazError {
+fn missing_ffmpeg_error(program: &OsStr, detail: impl fmt::Display) -> ClipazError {
     ClipazError::CaptureStart(format!(
-        "failed to run ffmpeg ({detail}); put ffmpeg.exe next to clipaz.exe"
+        "failed to run ffmpeg '{}' ({detail}); put ffmpeg.exe next to clipaz.exe or reinstall clipaz",
+        program.to_string_lossy()
     ))
 }
 
@@ -251,7 +252,7 @@ fn resolve_encoder(
     });
 
     if let Some(err) = spawn_err {
-        return Err(missing_ffmpeg_error(err));
+        return Err(missing_ffmpeg_error(program, err));
     }
 
     if let Some(slot) = cache {
@@ -299,16 +300,19 @@ impl fmt::Debug for WindowsCapture {
 }
 
 impl WindowsCapture {
-    /// Validates `config`, selects (and caches) a working H.264 encoder, and spawns `ffmpeg`
+    /// Validates `config`, selects (and caches) a working H.264 encoder, and spawns `program`
     /// capturing `monitor`.
+    ///
+    /// Encoder selection is cached process-wide and assumes callers pass the same resolved
+    /// `ffmpeg` binary across starts and reconnects.
     ///
     /// # Errors
     /// Returns [`ClipazError::InvalidConfig`] if `config` is invalid, or
-    /// [`ClipazError::CaptureStart`] if `ffmpeg` cannot be run or the stderr log file
+    /// [`ClipazError::CaptureStart`] if `program` cannot be run or the stderr log file
     /// cannot be created.
-    pub fn start(config: &Config, monitor: u32) -> Result<Self, ClipazError> {
+    pub fn start(program: &OsStr, config: &Config, monitor: u32) -> Result<Self, ClipazError> {
         Self::start_inner(
-            OsStr::new("ffmpeg"),
+            program,
             config,
             monitor,
             default_log_path(),
@@ -355,7 +359,7 @@ impl WindowsCapture {
             Ok(stream) => stream,
             Err(ClipazError::CaptureStart(detail)) => {
                 let _ = fs::remove_file(&log_path);
-                return Err(missing_ffmpeg_error(detail));
+                return Err(missing_ffmpeg_error(program, detail));
             }
             Err(err) => {
                 let _ = fs::remove_file(&log_path);
@@ -801,11 +805,31 @@ mod tests {
             ..sample_config()
         };
 
-        let err = WindowsCapture::start(&invalid, 0).unwrap_err();
+        let err = WindowsCapture::start(OsStr::new("ffmpeg"), &invalid, 0).unwrap_err();
         assert!(
             matches!(err, ClipazError::InvalidConfig(_)),
             "expected InvalidConfig, got {err:?}"
         );
+    }
+
+    #[test]
+    fn windows_capture_start_uses_given_program_path() {
+        let sentinel = "clipaz-sentinel-ffmpeg-path-slice12-nonexistent";
+        let err = WindowsCapture::start(OsStr::new(sentinel), &sample_config(), 0).unwrap_err();
+
+        match err {
+            ClipazError::CaptureStart(msg) => {
+                assert!(
+                    msg.contains(sentinel),
+                    "error must contain the exact program path passed to start: {msg}"
+                );
+                assert!(
+                    msg.contains("ffmpeg.exe") && msg.contains("clipaz.exe"),
+                    "error must retain guidance for missing ffmpeg.exe: {msg}"
+                );
+            }
+            other => panic!("expected ClipazError::CaptureStart, got {other:?}"),
+        }
     }
 
     #[test]
@@ -841,16 +865,17 @@ mod tests {
     fn spawn_with_log_missing_binary_cleans_up_log_file_and_mentions_ffmpeg() {
         let dir = TestDir::new("spawn-missing-bin");
         let log_path = dir.path().join("clipaz-ffmpeg-spawn-missing.log");
+        let missing = "clipaz-nonexistent-ffmpeg-binary";
 
-        let err = WindowsCapture::spawn_with_log(
-            OsStr::new("clipaz-nonexistent-ffmpeg-binary"),
-            &[],
-            log_path.clone(),
-        )
-        .unwrap_err();
+        let err =
+            WindowsCapture::spawn_with_log(OsStr::new(missing), &[], log_path.clone()).unwrap_err();
 
         match err {
             ClipazError::CaptureStart(msg) => {
+                assert!(
+                    msg.contains(missing),
+                    "spawn failure must include the program path: {msg}"
+                );
                 assert!(
                     msg.contains("ffmpeg.exe") && msg.contains("clipaz.exe"),
                     "spawn failure must instruct placing ffmpeg.exe next to clipaz.exe: {msg}"

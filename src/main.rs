@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+use std::ffi::OsStr;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
@@ -17,6 +18,7 @@ use clipaz::capture::windows::WindowsCapture;
 use clipaz::engine::Command;
 use clipaz::engine::{EngineHandle, Event, STARTING_SHUTDOWN_TIMEOUT};
 use clipaz::error::ClipazError;
+use clipaz::ffmpeg::resolve_ffmpeg_binary;
 use clipaz::gui::{ClipazGui, WINDOW_TITLE, native_options};
 #[cfg(target_os = "linux")]
 use clipaz::hotkey_linux::PortalHotkeyWatcher;
@@ -38,24 +40,24 @@ fn report_startup_error(msg: &str) {
     }
 }
 
-fn start_capture_app(settings: &Settings) -> Result<App<FfmpegSaver>, ClipazError> {
+fn start_capture_app(ffmpeg: &OsStr, settings: &Settings) -> Result<App<FfmpegSaver>, ClipazError> {
     let config = settings.to_config();
 
     #[cfg(target_os = "linux")]
     {
         let backend = LinuxCapture::start(&config)?;
-        App::start(config, backend, FfmpegSaver::new())
+        App::start(config, backend, FfmpegSaver::with_binary(ffmpeg))
     }
 
     #[cfg(target_os = "windows")]
     {
-        let backend = WindowsCapture::start(&config, settings.monitor)?;
-        App::start(config, backend, FfmpegSaver::new())
+        let backend = WindowsCapture::start(ffmpeg, &config, settings.monitor)?;
+        App::start(config, backend, FfmpegSaver::with_binary(ffmpeg))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        let _ = config;
+        let _ = (ffmpeg, config);
         Err(ClipazError::CaptureStart(
             "live desktop capture is only supported on Linux and Windows".to_string(),
         ))
@@ -193,11 +195,12 @@ fn sound_for_event(
 }
 
 fn main() -> ExitCode {
+    let ffmpeg = resolve_ffmpeg_binary();
     let egui_ctx_slot: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let repaint_ctx = Arc::clone(&egui_ctx_slot);
 
     let mut engine = match EngineHandle::spawn(
-        start_capture_app,
+        move |settings| start_capture_app(&ffmpeg, settings),
         move |event: Event| {
             play_event_sound(event);
             if let Some(ctx) = repaint_ctx.get() {

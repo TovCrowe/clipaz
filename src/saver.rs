@@ -809,6 +809,32 @@ mod tests {
     }
 
     #[test]
+    fn ffmpeg_saver_with_binary_preserves_explicit_path() {
+        let custom_path = PathBuf::from("custom-clipaz-bundle")
+            .join("bin")
+            .join("ffmpeg-bundled");
+        let saver = FfmpegSaver::with_binary(&custom_path);
+        assert_eq!(saver.program, custom_path.as_os_str());
+
+        let root = TestDir::new("explicit-binary-path");
+        let output_dir = root.path();
+        let expected = custom_path.clone();
+        let (runner, calls, _) = StubRunner::new(move |program, args, _| {
+            assert_eq!(program, expected.as_os_str());
+            let tmp_path = PathBuf::from(args.last().expect("tmp output arg"));
+            fs::write(&tmp_path, b"ftypisom-mock-mp4")?;
+            Ok(CommandOutput {
+                exit_code: Some(0),
+                stderr: String::new(),
+            })
+        });
+        let runner_saver = FfmpegSaver::with_runner(&custom_path, runner);
+        let metadata = runner_saver.save(b"mpegts-payload", output_dir).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(metadata.path.is_file());
+    }
+
+    #[test]
     fn save_rejects_empty_output_dir() {
         let (runner, calls, _) = StubRunner::new(|_, _, _| {
             panic!("runner must not be invoked when output_dir is empty");
