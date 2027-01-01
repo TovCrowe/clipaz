@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use clipaz::app::App;
+use clipaz::app_mutex::acquire_app_mutex;
 #[cfg(target_os = "linux")]
 use clipaz::capture::linux::LinuxCapture;
 #[cfg(target_os = "windows")]
@@ -195,6 +196,7 @@ fn sound_for_event(
 }
 
 fn main() -> ExitCode {
+    acquire_app_mutex();
     let ffmpeg = resolve_ffmpeg_binary();
     let egui_ctx_slot: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let repaint_ctx = Arc::clone(&egui_ctx_slot);

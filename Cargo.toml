@@ -2,6 +2,7 @@
 name = "clipaz"
 version = "0.2.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 dirs = "7"
@@ -19,4 +20,10 @@ signal-hook = "0.4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 global-hotkey = "0.11"
-windows-sys = { version = "0.101", features = ["Win32_System_Diagnostics_Debug", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

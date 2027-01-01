@@ -1,4 +1,5 @@
 pub mod app;
+pub mod app_mutex;
 pub mod buffer;
 pub mod capture;
 pub mod config;

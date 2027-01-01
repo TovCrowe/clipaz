@@ -1,0 +1,385 @@
+name: Package Windows
+
+on:
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - "packaging/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "LICENSE"
+      - "src/app_mutex.rs"
+      - "src/ffmpeg.rs"
+      - "src/main.rs"
+      - ".cargo/config.toml"
+      - ".github/workflows/package-windows.yml"
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: "Name of the uploaded dist artifact"
+        required: false
+        type: string
+        default: "clipaz-windows-dist"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_ABOUT_VERSION: "0.9.3"
+  CARGO_ABOUT_SHA256: "9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02"
+
+jobs:
+  package-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned cargo-about
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $ver = $env:CARGO_ABOUT_VERSION
+          $expectedSha = $env:CARGO_ABOUT_SHA256.ToLowerInvariant()
+          $archiveName = "cargo-about-$ver-x86_64-pc-windows-msvc.tar.gz"
+          $url = "https://github.com/EmbarkStudios/cargo-about/releases/download/$ver/$archiveName"
+          $tempDir = Join-Path $env:RUNNER_TEMP 'cargo-about-install'
+          $archivePath = Join-Path $tempDir $archiveName
+          $binDir = Join-Path $tempDir 'bin'
+          New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+
+          curl.exe -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o $archivePath $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $url" }
+
+          $actualSha = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "cargo-about SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+
+          tar.exe -xzf $archivePath --strip-components=1 -C $binDir
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract $archivePath" }
+
+          if (-not (Test-Path -LiteralPath (Join-Path $binDir 'cargo-about.exe') -PathType Leaf)) {
+            throw "cargo-about.exe not found after extracting $archivePath"
+          }
+
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $binDir 'cargo-about.exe') --version
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Fetch and verify pinned FFmpeg binary and source archive
+        run: ./packaging/windows/fetch-ffmpeg.ps1
+
+      - name: Package Windows installer, portable zip, and notices
+        run: ./packaging/windows/package.ps1
+
+      - name: Verify SHA256SUMS, portable archive, notices, and install/upgrade/uninstall smoke test
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          function Get-CargoVersion {
+            $inPackage = $false
+            foreach ($line in (Get-Content -LiteralPath 'Cargo.toml' -Encoding UTF8)) {
+              $trimmed = $line.Trim()
+              if ($trimmed -match '^\[(.+)\]$') {
+                $inPackage = ($Matches[1].Trim() -eq 'package')
+                continue
+              }
+              if ($inPackage -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+                return $Matches[1]
+              }
+            }
+            throw 'Could not parse version from Cargo.toml'
+          }
+
+          function Get-AppIdGuid {
+            foreach ($line in (Get-Content -LiteralPath 'packaging/windows/clipaz.iss' -Encoding UTF8)) {
+              if ($line.Trim() -match '^AppId=\{\{([0-9A-Fa-f-]+)\}$') {
+                return $Matches[1]
+              }
+            }
+            throw 'Could not parse AppId GUID from packaging/windows/clipaz.iss'
+          }
+
+          function Test-AppMutexPresent {
+            param([string]$MutexName)
+            $existing = $null
+            if ([System.Threading.Mutex]::TryOpenExisting($MutexName, [ref]$existing)) {
+              $existing.Dispose()
+              return $true
+            }
+            return $false
+          }
+
+          function Get-ProcessTreePids {
+            param([int]$RootPid)
+            $allProcs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+            $visited = [System.Collections.Generic.HashSet[int]]::new()
+            $queue = [System.Collections.Generic.Queue[int]]::new()
+            [void]$visited.Add($RootPid)
+            $queue.Enqueue($RootPid)
+            while ($queue.Count -gt 0) {
+              $current = $queue.Dequeue()
+              foreach ($p in $allProcs) {
+                if ([int]$p.ParentProcessId -eq $current) {
+                  $childPid = [int]$p.ProcessId
+                  if ($visited.Add($childPid)) {
+                    $queue.Enqueue($childPid)
+                  }
+                }
+              }
+            }
+            return @($visited)
+          }
+
+          $version = Get-CargoVersion
+          $appGuid = Get-AppIdGuid
+          $ffmpegMeta = Get-Content -LiteralPath 'packaging/windows/ffmpeg.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+
+          $distDir = (Resolve-Path -LiteralPath 'dist').Path
+          $setupName = "clipaz-$version-windows-x64-setup.exe"
+          $portableName = "clipaz-$version-windows-x64-portable.zip"
+          $sourceName = $ffmpegMeta.source_archive_filename
+
+          $setupPath = Join-Path $distDir $setupName
+          $portablePath = Join-Path $distDir $portableName
+          $sourcePath = Join-Path $distDir $sourceName
+          $shaSumsPath = Join-Path $distDir 'SHA256SUMS.txt'
+
+          Write-Host '==> Verifying SHA256SUMS.txt'
+          $expectedAssets = @($setupName, $portableName, $sourceName)
+          $shaLines = @(Get-Content -LiteralPath $shaSumsPath -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($shaLines.Count -ne $expectedAssets.Count) {
+            throw "Expected $($expectedAssets.Count) entries in SHA256SUMS.txt, got $($shaLines.Count)"
+          }
+          $seenAssets = @{}
+          foreach ($line in $shaLines) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+              throw "Malformed SHA256SUMS.txt line: '$line'"
+            }
+            $recordedHash = $Matches[1]
+            $fileName = $Matches[2]
+            $filePath = Join-Path $distDir $fileName
+            if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
+              throw "File listed in SHA256SUMS.txt does not exist: $filePath"
+            }
+            $actualHash = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $recordedHash) {
+              throw "SHA256SUMS.txt mismatch for ${fileName}: recorded $recordedHash, actual $actualHash"
+            }
+            $seenAssets[$fileName] = $true
+          }
+          foreach ($asset in $expectedAssets) {
+            if (-not $seenAssets.ContainsKey($asset)) {
+              throw "Missing '$asset' from SHA256SUMS.txt"
+            }
+          }
+
+          Write-Host '==> Extracting and verifying portable .zip contents and notices'
+          $bundleFiles = @('clipaz.exe', 'ffmpeg.exe', 'LICENSE', 'LICENSE-FFMPEG.txt', 'THIRD-PARTY-NOTICES.txt')
+          $smokeRoot = Join-Path $env:RUNNER_TEMP "clipaz-smoke-$([guid]::NewGuid().ToString('N'))"
+          $portableExtractDir = Join-Path $smokeRoot 'portable'
+          $installDir = Join-Path $smokeRoot 'clipaz-install'
+          New-Item -ItemType Directory -Path $portableExtractDir -Force | Out-Null
+
+          Expand-Archive -LiteralPath $portablePath -DestinationPath $portableExtractDir -Force
+          $topEntries = @(Get-ChildItem -LiteralPath $portableExtractDir)
+          $expectedRootFolder = "clipaz-$version-windows-x64"
+          if ($topEntries.Count -ne 1 -or $topEntries[0].Name -ne $expectedRootFolder) {
+            throw "Portable zip must contain a single root folder '$expectedRootFolder'"
+          }
+          $portableBundleDir = $topEntries[0].FullName
+          foreach ($f in $bundleFiles) {
+            $p = Join-Path $portableBundleDir $f
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -le 0) {
+              throw "Missing or empty file in portable zip: $p"
+            }
+          }
+
+          $noticesText = Get-Content -LiteralPath (Join-Path $portableBundleDir 'THIRD-PARTY-NOTICES.txt') -Raw -Encoding UTF8
+          $x264Entry = @($ffmpegMeta.libraries | Where-Object { $_.name -eq 'x264' }) | Select-Object -First 1
+          if ($null -eq $x264Entry) {
+            throw 'Expected x264 library entry in packaging/windows/ffmpeg.json'
+          }
+          $requiredMarkers = @(
+            'Ubuntu Font Licence',
+            'Source Foundry',
+            'Bitstream',
+            'SIL Open Font License',
+            'emoji-icon-font',
+            $ffmpegMeta.version,
+            $ffmpegMeta.ffmpeg_commit,
+            $ffmpegMeta.source_archive_url,
+            $x264Entry.name,
+            $x264Entry.commit
+          )
+          foreach ($marker in $requiredMarkers) {
+            if (-not $noticesText.Contains($marker)) {
+              throw "THIRD-PARTY-NOTICES.txt is missing required marker: '$marker'"
+            }
+          }
+          Write-Host '==> All THIRD-PARTY-NOTICES.txt markers verified'
+
+          Write-Host '==> Planting user-data sentinel files before installation'
+          $videosClipazDir = Join-Path ([Environment]::GetFolderPath('MyVideos')) 'clipaz'
+          $settingsDataDir = Join-Path $env:APPDATA 'clipaz\data'
+          New-Item -ItemType Directory -Path $videosClipazDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $settingsDataDir -Force | Out-Null
+          $videosSentinel = Join-Path $videosClipazDir 'sentinel-clip.txt'
+          $settingsSentinel = Join-Path $settingsDataDir 'sentinel-settings.txt'
+          $sentinelValue = "clipaz-sentinel-$([guid]::NewGuid().ToString('N'))"
+          Set-Content -LiteralPath $videosSentinel -Value $sentinelValue -NoNewline -Encoding UTF8
+          Set-Content -LiteralPath $settingsSentinel -Value $sentinelValue -NoNewline -Encoding UTF8
+
+          $startMenuShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'clipaz.lnk'
+          $installArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$installDir")
+          $uninstallArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+
+          Write-Host '==> Running initial silent install'
+          $install1 = Start-Process -FilePath $setupPath -ArgumentList $installArgs -Wait -PassThru
+          if ($install1.ExitCode -ne 0) {
+            throw "Initial silent install failed with exit code $($install1.ExitCode)"
+          }
+
+          foreach ($f in ($bundleFiles + @('unins000.exe'))) {
+            $p = Join-Path $installDir $f
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -le 0) {
+              throw "Missing or empty installed file: $p"
+            }
+          }
+          if (-not (Test-Path -LiteralPath $startMenuShortcut -PathType Leaf)) {
+            throw "Missing Start Menu shortcut after install: $startMenuShortcut"
+          }
+
+          $installedClipaz = Join-Path $installDir 'clipaz.exe'
+          $uninstallerPath = Join-Path $installDir 'unins000.exe'
+          $mutexName = 'Local\clipaz-running'
+
+          Write-Host '==> Running live clipaz.exe AppMutex abort check for upgrade and uninstall'
+          $proc = Start-Process -FilePath $installedClipaz -WorkingDirectory $installDir -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(30)
+            $mutexObserved = $false
+            while ((Get-Date) -lt $deadline) {
+              if (Test-AppMutexPresent -MutexName $mutexName) {
+                $mutexObserved = $true
+                break
+              }
+              if ($proc.HasExited) {
+                throw "Installed clipaz.exe exited prematurely (code $($proc.ExitCode)) before creating $mutexName"
+              }
+              Start-Sleep -Milliseconds 100
+            }
+            if (-not $mutexObserved) {
+              throw "Timed out waiting for clipaz.exe to create mutex $mutexName"
+            }
+            Write-Host "==> Observed live mutex $mutexName (PID $($proc.Id))"
+
+            $blockedUpgrade = Start-Process -FilePath $setupPath -ArgumentList $installArgs -Wait -PassThru
+            if ($blockedUpgrade.ExitCode -eq 0) {
+              throw 'Silent upgrade unexpectedly succeeded while clipaz.exe was holding AppMutex'
+            }
+            Write-Host "==> Silent upgrade aborted as expected with exit code $($blockedUpgrade.ExitCode)"
+
+            $blockedUninstall = Start-Process -FilePath $uninstallerPath -ArgumentList $uninstallArgs -Wait -PassThru
+            if ($blockedUninstall.ExitCode -eq 0) {
+              throw 'Silent uninstall unexpectedly succeeded while clipaz.exe was holding AppMutex'
+            }
+            Write-Host "==> Silent uninstall aborted as expected with exit code $($blockedUninstall.ExitCode)"
+
+            if (-not (Test-Path -LiteralPath $installedClipaz -PathType Leaf)) {
+              throw 'clipaz.exe was removed despite blocked uninstall'
+            }
+          } finally {
+            $pidsToWait = Get-ProcessTreePids -RootPid $proc.Id
+            Write-Host "==> Terminating clipaz.exe process tree (PIDs: $($pidsToWait -join ', '))"
+            & taskkill.exe /T /F /PID $proc.Id 2>&1 | Out-Null
+
+            $stopDeadline = (Get-Date).AddSeconds(30)
+            while ((Get-Date) -lt $stopDeadline) {
+              $stillAlive = @($pidsToWait | Where-Object { $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue) })
+              $mutexStillHeld = Test-AppMutexPresent -MutexName $mutexName
+              if ($stillAlive.Count -eq 0 -and -not $mutexStillHeld) {
+                break
+              }
+              Start-Sleep -Milliseconds 100
+            }
+
+            $remainingPids = @($pidsToWait | Where-Object { $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue) })
+            if ($remainingPids.Count -gt 0) {
+              throw "Timed out waiting for clipaz process tree PIDs to exit: $($remainingPids -join ', ')"
+            }
+            if (Test-AppMutexPresent -MutexName $mutexName) {
+              throw "Mutex $mutexName still exists after terminating clipaz.exe process tree"
+            }
+          }
+
+          Write-Host '==> Running in-place upgrade install #2'
+          $install2 = Start-Process -FilePath $setupPath -ArgumentList $installArgs -Wait -PassThru
+          if ($install2.ExitCode -ne 0) {
+            throw "In-place upgrade install failed with exit code $($install2.ExitCode)"
+          }
+
+          $uninstallRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+          $matchingEntries = @(Get-ChildItem -LiteralPath $uninstallRegPath -ErrorAction Stop | Where-Object { $_.PSChildName -like "*$appGuid*" })
+          if ($matchingEntries.Count -ne 1) {
+            throw "Expected exactly 1 Uninstall registry entry matching AppId '$appGuid', found $($matchingEntries.Count)"
+          }
+          Write-Host "==> Verified single Uninstall registry entry: $($matchingEntries[0].PSChildName)"
+
+          Write-Host '==> Running silent uninstall'
+          $uninstall = Start-Process -FilePath $uninstallerPath -ArgumentList $uninstallArgs -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) {
+            throw "Silent uninstall failed with exit code $($uninstall.ExitCode)"
+          }
+
+          $cleanupDeadline = (Get-Date).AddSeconds(30)
+          $allCleaned = $false
+          while ((Get-Date) -lt $cleanupDeadline) {
+            $leftover = @()
+            foreach ($f in ($bundleFiles + @('unins000.exe'))) {
+              $p = Join-Path $installDir $f
+              if (Test-Path -LiteralPath $p) {
+                $leftover += $p
+              }
+            }
+            if (Test-Path -LiteralPath $startMenuShortcut) {
+              $leftover += $startMenuShortcut
+            }
+            if ($leftover.Count -eq 0) {
+              $allCleaned = $true
+              break
+            }
+            Start-Sleep -Milliseconds 200
+          }
+          if (-not $allCleaned) {
+            throw "Uninstall left files or shortcuts behind: $($leftover -join ', ')"
+          }
+
+          Write-Host '==> Verifying user data sentinel files survived uninstall untouched'
+          foreach ($sentinel in @($videosSentinel, $settingsSentinel)) {
+            if (-not (Test-Path -LiteralPath $sentinel -PathType Leaf)) {
+              throw "User data sentinel file was deleted by uninstall: $sentinel"
+            }
+            $content = Get-Content -LiteralPath $sentinel -Raw -Encoding UTF8
+            if ($content -ne $sentinelValue) {
+              throw "User data sentinel file was modified by uninstall: $sentinel"
+            }
+          }
+
+          Write-Host '==> Windows packaging and installer smoke test passed!'
+
+      - name: Upload Windows dist artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact-name || 'clipaz-windows-dist' }}
+          path: dist/*
+          if-no-files-found: error
