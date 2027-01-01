@@ -41,7 +41,7 @@ Flag only when clearly warranted by the diff (repo architecture rules always ove
 
 ## Axis 2: Spec, Edge Cases & Correctness
 
-Compare the diff against the active slice's **Spec**, **Tests**, and **Check** sections in `docs/SDD-v0.2.md` (along with its **Rules** section). If the slice is not covered there, verify against the PR title/description, commit messages, and each module's public contract.
+Compare the diff against the active slice's **Spec**, **Tests**, and **Check** sections in `docs/SDD-v0.3.md` (along with its **Rules** section). If the slice is not covered there, verify against the PR title/description, commit messages, and each module's public contract.
 
 Check specifically for:
 1. **Missing or partial requirements / tests:** Would mutating a loop (`while` -> `if`), flipping a boundary (`>` -> `>=`), or removing an error path still let all tests pass?

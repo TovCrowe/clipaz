@@ -4,6 +4,7 @@ pub mod capture;
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod ffmpeg;
 pub mod gui;
 #[cfg(target_os = "windows")]
 pub mod hotkey;
