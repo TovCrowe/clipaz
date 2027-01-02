@@ -1,0 +1,508 @@
+{
+  "version": "n8.1.4-54-gc9f829d653",
+  "ffmpeg_commit": "c9f829d6537c35a5754b54464cc884e3ad4b69ac",
+  "btbn_commit": "f9657781b2b015692f7de1cbb54cb5a8301eb323",
+  "url": "https://github.com/TovCrowe/clipaz/releases/download/ffmpeg-mirror-2026-12-31/ffmpeg-n8.1.4-54-gc9f829d653-win64-gpl-8.1.zip",
+  "sha256": "57b3db55624050c9979c266d78de30f70be28c71df26b1fe5b0155c0d1618b0f",
+  "source_archive_filename": "ffmpeg-n8.1.4-54-gc9f829d653-source.tar.gz",
+  "source_archive_url": "https://github.com/TovCrowe/clipaz/releases/download/ffmpeg-mirror-2026-12-31/ffmpeg-n8.1.4-54-gc9f829d653-source.tar.gz",
+  "source_archive_sha256": "9837b7c3dedfac0602c784fb7e2881296446dcead26221d680fcdf922a6ddaa4",
+  "license": "GPL-3.0",
+  "libraries": [
+    {
+      "name": "amf",
+      "repo": "https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git",
+      "commit": "57ee0cfb0e1a08d9041f77435653794c1b012be0"
+    },
+    {
+      "name": "aom",
+      "repo": "https://aomedia.googlesource.com/aom",
+      "commit": "e0998479b3383b3e7f1cc62b5d8d44594e99287e"
+    },
+    {
+      "name": "avisynth",
+      "repo": "https://github.com/AviSynth/AviSynthPlus.git",
+      "commit": "a8c8422173bedf1114d2da58dc08413648e7a794"
+    },
+    {
+      "name": "brotli",
+      "repo": "https://github.com/google/brotli.git",
+      "commit": "eb91887887564007363be8e098a1809bae3967b0"
+    },
+    {
+      "name": "cairo",
+      "repo": "https://gitlab.freedesktop.org/cairo/cairo.git",
+      "commit": "2b02ee86bd1595c1a354ec676324f7a323189fd3"
+    },
+    {
+      "name": "chromaprint",
+      "repo": "https://github.com/acoustid/chromaprint.git",
+      "commit": "3b38c100022bdfb49be7797c4828a476f1621d55"
+    },
+    {
+      "name": "dav1d",
+      "repo": "https://code.videolan.org/videolan/dav1d.git",
+      "commit": "5d6387559f488f5f5216b8d057a917979c768e2b"
+    },
+    {
+      "name": "davs2",
+      "repo": "https://github.com/pkuvcl/davs2.git",
+      "commit": "b41cf117452e2d73d827f02d3e30aa20f1c721ac"
+    },
+    {
+      "name": "ffnvcodec",
+      "repo": "https://github.com/FFmpeg/nv-codec-headers.git",
+      "commit": "833faee5f7b8d3f56444347c587f4aed11ee213f"
+    },
+    {
+      "name": "fftw3",
+      "repo": "https://github.com/FFTW/fftw3.git",
+      "commit": "a7b679c528330cf6258253d6dcf5ec90552e6c93"
+    },
+    {
+      "name": "fontconfig",
+      "repo": "https://gitlab.freedesktop.org/fontconfig/fontconfig.git",
+      "commit": "170b98cfabfb988b9e83b5e2b79f57b1b0e24f7a"
+    },
+    {
+      "name": "freetype",
+      "repo": "https://gitlab.freedesktop.org/freetype/freetype.git",
+      "commit": "84255ea20269cfc0f92fd15cdfcd8afa1e7e9c8c"
+    },
+    {
+      "name": "frei0r",
+      "repo": "https://github.com/dyne/frei0r.git",
+      "commit": "ae2957025c235481fe251ed7e4c1414d180bbfa0"
+    },
+    {
+      "name": "fribidi",
+      "repo": "https://github.com/fribidi/fribidi.git",
+      "commit": "15393e4937aa95bcf865d92143735746aeb654fa"
+    },
+    {
+      "name": "glib",
+      "repo": "https://github.com/GNOME/glib.git",
+      "commit": "e712095f35f4f4d6398eece956869268b8c7c17c"
+    },
+    {
+      "name": "gme",
+      "repo": "https://github.com/libgme/game-music-emu.git",
+      "commit": "579fc3b64ae20fe3c1adbd4561c44c9f222136b9"
+    },
+    {
+      "name": "gmp",
+      "repo": "https://github.com/BtbN/gmplib.git",
+      "commit": "f9095918ead819c0a2340232891b5acac24b8085"
+    },
+    {
+      "name": "gnulib",
+      "repo": "https://git.savannah.gnu.org/git/gnulib.git",
+      "commit": "8682727b796eb810e023bcdbe9a92f3ae6089952"
+    },
+    {
+      "name": "harfbuzz",
+      "repo": "https://github.com/harfbuzz/harfbuzz.git",
+      "commit": "8b91135df759d0a43ae1774ca9a9f4d2e07eb7fd"
+    },
+    {
+      "name": "kvazaar",
+      "repo": "https://github.com/ultravideo/kvazaar.git",
+      "commit": "e5f407fb94639e54ad9be62013d692dd0445fbbf"
+    },
+    {
+      "name": "lcevcdec",
+      "repo": "https://github.com/v-novaltd/LCEVCdec.git",
+      "commit": "86aa4348d8418b04e25dba622bb74d57639a7dfb"
+    },
+    {
+      "name": "lcms2",
+      "repo": "https://github.com/mm2/Little-CMS.git",
+      "commit": "98220431139b5d71a9543fa8505e94846dc8fcdf"
+    },
+    {
+      "name": "libaribb24",
+      "repo": "https://github.com/nkoriyama/aribb24.git",
+      "commit": "5e9be272f96e00f15a2f3c5f8ba7e124862aec38"
+    },
+    {
+      "name": "libaribcaption",
+      "repo": "https://github.com/xqq/libaribcaption.git",
+      "commit": "f1fb3be467dab1418a114439e2e74924d93bfbb0"
+    },
+    {
+      "name": "libass",
+      "repo": "https://github.com/libass/libass.git",
+      "commit": "cd8fce77b7d7886cee431d8a8b168779df518596"
+    },
+    {
+      "name": "libbluray",
+      "repo": "https://code.videolan.org/videolan/libbluray.git",
+      "commit": "c0aaaab2150192aa329dd11c5531db545e5d902b"
+    },
+    {
+      "name": "libdvdcss",
+      "repo": "https://code.videolan.org/videolan/libdvdcss.git",
+      "commit": "811ce97a1d4d1c9d936f4b2707f533a9ef768251"
+    },
+    {
+      "name": "libdvdnav",
+      "repo": "https://code.videolan.org/videolan/libdvdnav.git",
+      "commit": "39e8c210d07b718779f9b5cf316219bdf3350bb3"
+    },
+    {
+      "name": "libdvdread",
+      "repo": "https://code.videolan.org/videolan/libdvdread.git",
+      "commit": "9acbe44df417baad08c4b8d896d876d8f8bce6e8"
+    },
+    {
+      "name": "libffi",
+      "repo": "https://github.com/libffi/libffi.git",
+      "commit": "720d8f0c4f3f9b22135ab766c47fb5769cfcd41f"
+    },
+    {
+      "name": "libiconv",
+      "repo": "https://git.savannah.gnu.org/git/libiconv.git",
+      "commit": "71d2eed23e94264abb1fff81a2caedff0a6ce170"
+    },
+    {
+      "name": "libjxl",
+      "repo": "https://github.com/libjxl/libjxl.git",
+      "commit": "191cf7e134add38459a460624ddb5fe7a16a176c"
+    },
+    {
+      "name": "libmp3lame",
+      "repo": "https://svn.code.sf.net/p/lame/svn/trunk/lame",
+      "commit": "r7175"
+    },
+    {
+      "name": "libogg",
+      "repo": "https://github.com/xiph/ogg.git",
+      "commit": "06a5e0262cdc28aa4ae6797627a783b5010440f0"
+    },
+    {
+      "name": "libopus",
+      "repo": "https://github.com/xiph/opus.git",
+      "commit": "02ba31e11009478dfde4a0604f2e56a8cefd7548"
+    },
+    {
+      "name": "libplacebo",
+      "repo": "https://code.videolan.org/videolan/libplacebo.git",
+      "commit": "aaafef9d3f42daadb89511a04a83f6355443abae"
+    },
+    {
+      "name": "libpng",
+      "repo": "https://github.com/glennrp/libpng.git",
+      "commit": "cd08bc1a156bbea2a981977936c7405d985a06f6"
+    },
+    {
+      "name": "librist",
+      "repo": "https://code.videolan.org/rist/librist.git",
+      "commit": "3f2755d1e0946a256553f024b3d438587ee78ede"
+    },
+    {
+      "name": "librsvg",
+      "repo": "https://github.com/GNOME/librsvg.git",
+      "commit": "96cfcc3fd91df21ba982117dc8459f293837c908"
+    },
+    {
+      "name": "libsamplerate",
+      "repo": "https://github.com/libsndfile/libsamplerate.git",
+      "commit": "0844c208f683527c08ea8a80acc13b398aa9c8bf"
+    },
+    {
+      "name": "libssh",
+      "repo": "https://gitlab.com/libssh/libssh-mirror.git",
+      "commit": "61243d661d938c8aada4983039ec05ce31822b2d"
+    },
+    {
+      "name": "libtheora",
+      "repo": "https://github.com/xiph/theora.git",
+      "commit": "28fd5ec77f0ad0e07a371cef1047828116f6bd8a"
+    },
+    {
+      "name": "libudfread",
+      "repo": "https://code.videolan.org/videolan/libudfread.git",
+      "commit": "8394f9d70c83138e87a688b65af07f4caa6119ec"
+    },
+    {
+      "name": "libunibreak",
+      "repo": "https://github.com/adah1972/libunibreak.git",
+      "commit": "9266fa15190eb2017476e6315b5176143a8f80b3"
+    },
+    {
+      "name": "libva",
+      "repo": "https://github.com/intel/libva.git",
+      "commit": "ef55beca983c7a6b0fa43ca6ae45a5a8e27a5a42"
+    },
+    {
+      "name": "libvorbis",
+      "repo": "https://github.com/xiph/vorbis.git",
+      "commit": "1b75110b5a2754ba1931d82dd83cb822b266a21d"
+    },
+    {
+      "name": "libvpx",
+      "repo": "https://chromium.googlesource.com/webm/libvpx",
+      "commit": "58d53b38c782b67b774b31a4701cfb0890aa6c40"
+    },
+    {
+      "name": "libwebp",
+      "repo": "https://chromium.googlesource.com/webm/libwebp",
+      "commit": "7dbad401961690e1803006f638add386ac38e6c4"
+    },
+    {
+      "name": "libxml2",
+      "repo": "https://github.com/GNOME/libxml2.git",
+      "commit": "83ef3a465137a5cbddd9a41a3f426ffb105d6510"
+    },
+    {
+      "name": "libzmq",
+      "repo": "https://github.com/zeromq/libzmq.git",
+      "commit": "46493370217ac135246617fa2f6ac819d8b61bfc"
+    },
+    {
+      "name": "lilv",
+      "repo": "https://github.com/lv2/lilv.git",
+      "commit": "4b8f30055fa5cb4134a2eb45fc1555bc04289314"
+    },
+    {
+      "name": "lv2",
+      "repo": "https://github.com/lv2/lv2.git",
+      "commit": "3c57dae600a5ad8d05acd53ee3490f7d91cb7be6"
+    },
+    {
+      "name": "mbedtls",
+      "repo": "https://github.com/ARMmbed/mbedtls.git",
+      "commit": "v4.3.0"
+    },
+    {
+      "name": "mingw",
+      "repo": "https://git.code.sf.net/p/mingw-w64/mingw-w64.git",
+      "commit": "fa932e4a585d459b0bb63ffae29fd74b8a67a24a"
+    },
+    {
+      "name": "mingw-std-threads",
+      "repo": "https://github.com/meganz/mingw-std-threads.git",
+      "commit": "c931bac289dd431f1dd30fc4a5d1a7be36668073"
+    },
+    {
+      "name": "onevpl",
+      "repo": "https://github.com/intel/libvpl.git",
+      "commit": "ec718e8ede859f16d29c3cdeba3a3025031bc83d"
+    },
+    {
+      "name": "openal",
+      "repo": "https://github.com/kcat/openal-soft.git",
+      "commit": "a4e571f67b1a0315d31585aea88609260d7402ab"
+    },
+    {
+      "name": "openapv",
+      "repo": "https://github.com/AcademySoftwareFoundation/openapv.git",
+      "commit": "c1d5c27c43b38345d9caa4fab23fb77384ec5179"
+    },
+    {
+      "name": "opencl",
+      "repo": "https://github.com/KhronosGroup/OpenCL-Headers.git",
+      "commit": "7bb4d0f409b4f8087e1a978f67f508d6fe9f2e7f"
+    },
+    {
+      "name": "opencl-icd-loader",
+      "repo": "https://github.com/KhronosGroup/OpenCL-ICD-Loader.git",
+      "commit": "0681b9e7c4dca4ce378cf09dbf299de28ff545ac"
+    },
+    {
+      "name": "opencore-amr",
+      "repo": "https://git.code.sf.net/p/opencore-amr/code",
+      "commit": "7dba8c32238418ce0b316a852b2224df586ca896"
+    },
+    {
+      "name": "openh264",
+      "repo": "https://github.com/cisco/openh264.git",
+      "commit": "d6f1960cdd746f6dc2702d90a4162d483b932782"
+    },
+    {
+      "name": "openjpeg",
+      "repo": "https://github.com/uclouvain/openjpeg.git",
+      "commit": "8314119b067c0fc77834731168daaebd379fdb12"
+    },
+    {
+      "name": "openmpt",
+      "repo": "https://github.com/OpenMPT/openmpt.git",
+      "commit": "816a028e2c5c26ad49819b49ee4c04c2c324e35f"
+    },
+    {
+      "name": "openssl",
+      "repo": "https://github.com/openssl/openssl.git",
+      "commit": "openssl-3.6.5"
+    },
+    {
+      "name": "pango",
+      "repo": "https://github.com/GNOME/pango.git",
+      "commit": "f6fbb7cc45e577fa95c95ee434282613b87822a7"
+    },
+    {
+      "name": "pcre2",
+      "repo": "https://github.com/PCRE2Project/pcre2.git",
+      "commit": "4f51bb7a506f8e2c7b89cfe08a8c07c832f5ad50"
+    },
+    {
+      "name": "pixman",
+      "repo": "https://gitlab.freedesktop.org/pixman/pixman.git",
+      "commit": "b88b92e512a33a222e08352e87ff90a57d33c7b5"
+    },
+    {
+      "name": "rav1e",
+      "repo": "https://github.com/xiph/rav1e.git",
+      "commit": "31435de9d76fddd38f6dcc31d4014574cebb2092"
+    },
+    {
+      "name": "rubberband",
+      "repo": "https://github.com/breakfastquay/rubberband.git",
+      "commit": "da48b9ac0961c3ce31b85ee3f51473e1300a86fa"
+    },
+    {
+      "name": "sdl",
+      "repo": "https://github.com/libsdl-org/SDL.git",
+      "commit": "e6b2d02cab7a6e0948a607deeb9bcca795cc43f1"
+    },
+    {
+      "name": "serd",
+      "repo": "https://github.com/drobilla/serd.git",
+      "commit": "3c7e7b1c1376083c4236e95f13e4f495dfb2e5cc"
+    },
+    {
+      "name": "shaderc",
+      "repo": "https://github.com/google/shaderc.git",
+      "commit": "3a6c74a0bd91523d55f9b7a134a5e87a353743c1"
+    },
+    {
+      "name": "snappy",
+      "repo": "https://github.com/google/snappy.git",
+      "commit": "946606459314e55d029c85f9a8c46f8809467f0f"
+    },
+    {
+      "name": "sord",
+      "repo": "https://github.com/drobilla/sord.git",
+      "commit": "4b5232bb91e7f2f1b84df384494d073fabbcd312"
+    },
+    {
+      "name": "soxr",
+      "repo": "https://git.code.sf.net/p/soxr/code",
+      "commit": "945b592b70470e29f917f4de89b4281fbbd540c0"
+    },
+    {
+      "name": "spirv-cross",
+      "repo": "https://github.com/KhronosGroup/SPIRV-Cross.git",
+      "commit": "41c2648c7d1d45b9c97922af2f6ad75e26802c29"
+    },
+    {
+      "name": "spirv-headers",
+      "repo": "https://github.com/KhronosGroup/SPIRV-Headers.git",
+      "commit": "ce4f29cd5a7b810166292fcf2bb0f7fb9918c60e"
+    },
+    {
+      "name": "sratom",
+      "repo": "https://github.com/lv2/sratom.git",
+      "commit": "9e8ee84eed502e6030ce8bb49694fd28542b08fc"
+    },
+    {
+      "name": "srt",
+      "repo": "https://github.com/Haivision/srt.git",
+      "commit": "562958a9947b6fb08cdd5cf4a5b6698dcd7afa36"
+    },
+    {
+      "name": "svtav1",
+      "repo": "https://github.com/AOMediaCodec/SVT-AV1.git",
+      "commit": "997cac9ccb55ca91e763019df61d89e5981a490e"
+    },
+    {
+      "name": "twolame",
+      "repo": "https://github.com/njh/twolame.git",
+      "commit": "8715b3b365ea2294d0c86b341c6e03960e35ede1"
+    },
+    {
+      "name": "uavs3d",
+      "repo": "https://github.com/uavs3/uavs3d.git",
+      "commit": "0e20d2c291853f196c68922a264bcd8471d75b68"
+    },
+    {
+      "name": "vapoursynth",
+      "repo": "https://github.com/vapoursynth/vapoursynth.git",
+      "commit": "R82"
+    },
+    {
+      "name": "vidstab",
+      "repo": "https://github.com/georgmartius/vid.stab.git",
+      "commit": "e2445c4081658318223762a696eb1c645c2d7168"
+    },
+    {
+      "name": "vmaf",
+      "repo": "https://github.com/Netflix/vmaf.git",
+      "commit": "159f2da61118d3b9f20f0ae39cf6bfa7a6057a82"
+    },
+    {
+      "name": "vulkan-headers",
+      "repo": "https://github.com/KhronosGroup/Vulkan-Headers.git",
+      "commit": "v1.4.372"
+    },
+    {
+      "name": "vulkan-loader",
+      "repo": "https://github.com/BtbN/Vulkan-Shim-Loader.git",
+      "commit": "65b3936528cd92eb4ea3de485d03f858a3850484"
+    },
+    {
+      "name": "vvenc",
+      "repo": "https://github.com/fraunhoferhhi/vvenc.git",
+      "commit": "529cef5f31baf6cf3cdd602c701e6314548164e7"
+    },
+    {
+      "name": "x264",
+      "repo": "https://code.videolan.org/videolan/x264.git",
+      "commit": "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee"
+    },
+    {
+      "name": "x265",
+      "repo": "https://github.com/Multicorewareinc/x265.git",
+      "commit": "39debe9af6a462ca1c6bd091cb58e05c08af96f8"
+    },
+    {
+      "name": "xavs2",
+      "repo": "https://github.com/pkuvcl/xavs2.git",
+      "commit": "eae1e8b9d12468059bdd7dee893508e470fa83d8"
+    },
+    {
+      "name": "xvid",
+      "repo": "https://svn.xvid.org/trunk/xvidcore",
+      "commit": "r2204"
+    },
+    {
+      "name": "xxhash",
+      "repo": "https://github.com/Cyan4973/xxHash.git",
+      "commit": "2ec67caeb18ec15ae60c0853174331089acddfc0"
+    },
+    {
+      "name": "xz",
+      "repo": "https://github.com/tukaani-project/xz.git",
+      "commit": "59fe283691c0d18793e3aad43cdf45ea700a3972"
+    },
+    {
+      "name": "zimg",
+      "repo": "https://github.com/sekrit-twc/zimg.git",
+      "commit": "61d7ab240bcb28a8f3161d36a7d27fb1a0576167"
+    },
+    {
+      "name": "zix",
+      "repo": "https://github.com/drobilla/zix.git",
+      "commit": "3a026cd65b26eba0c8c60c7f8fdaa9acd97ba4b6"
+    },
+    {
+      "name": "zlib",
+      "repo": "https://github.com/madler/zlib.git",
+      "commit": "3a4e51569cbdf19726935cd308e69d395d051935"
+    },
+    {
+      "name": "zstd",
+      "repo": "https://github.com/facebook/zstd.git",
+      "commit": "9943ea1f2693dc150750b9b90ab728544431091d"
+    }
+  ]
+}
