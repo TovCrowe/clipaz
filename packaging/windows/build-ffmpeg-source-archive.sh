@@ -7,7 +7,7 @@ set -euo pipefail
 # `source_archive_sha256` in packaging/windows/ffmpeg.json, and writes
 # `ffmpeg-<version>-source.tar.gz`.
 #
-# Requires: docker, git, jq, sha256sum, tar, gzip.
+# Requires: docker, git, jq, sha256sum, tar, gzip, xz.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -84,7 +84,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-for cmd in docker git jq sha256sum tar; do
+for cmd in docker git jq sha256sum tar xz gzip; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "Error: required tool '$cmd' not found in PATH" >&2
         exit 1
@@ -174,6 +174,7 @@ LIBRARIES_JSONL="${WORKDIR}/libraries.jsonl"
     cd "$BTBN_DIR"
     # shellcheck disable=SC1091
     source util/vars.sh "${VARS_ARGS[@]}"
+    FFVER="$(ffbuild_ffver)"
 
     for SCRIPT in scripts.d/*.sh scripts.d/*/*.sh; do
         PARENT_DIR="$(dirname "$SCRIPT")"
@@ -208,37 +209,117 @@ LIBRARIES_JSONL="${WORKDIR}/libraries.jsonl"
             fi
             DLHASH="$(sha256sum <<<"$STG" | cut -d' ' -f1)"
             LIB_NAME="${STAGENAME#[0-9][0-9]-}"
-            LIB_REPO="${SCRIPT_REPO:-${SCRIPT_URL:-}}"
-            LIB_COMMIT="${SCRIPT_COMMIT:-${SCRIPT_REV:+r$SCRIPT_REV}}"
-            printf '%s\t%s\t%s\t%s\t%s\n' "$STAGENAME" "$DLHASH" "$LIB_NAME" "$LIB_REPO" "$LIB_COMMIT"
+
+            # Keep .git intact if the stage invokes git during build (e.g. git am, git tag)
+            # or explicitly unshallows history during download.
+            KEEP_GIT=0
+            if declare -f ffbuild_dockerbuild >/dev/null 2>&1 \
+                && declare -f ffbuild_dockerbuild | grep -qE '(^|[^[:alnum:]_])git([^[:alnum:]_]|$)'; then
+                KEEP_GIT=1
+            fi
+            if printf '%s\n' "$STG" | grep -q 'unshallow'; then
+                KEEP_GIT=1
+            fi
+
+            printf 'STAGE\t%s\t%s\t%s\n' "$STAGENAME" "$DLHASH" "$KEEP_GIT"
+
+            EMITTED=0
+            if [[ "$LIB_NAME" == "ffnvcodec" ]]; then
+                # Mirror scripts.d/50-ffnvcodec.sh FFVER selection.
+                if (( FFVER < 900 )); then
+                    SEL_REPO="${SCRIPT_REPO3:-}"
+                    SEL_COMMIT="${SCRIPT_COMMIT3:-}"
+                elif (( FFVER <= 901 )); then
+                    SEL_REPO="${SCRIPT_REPO2:-}"
+                    SEL_COMMIT="${SCRIPT_COMMIT2:-}"
+                else
+                    SEL_REPO="${SCRIPT_REPO:-}"
+                    SEL_COMMIT="${SCRIPT_COMMIT:-}"
+                fi
+                if [[ -z "$SEL_REPO" || -z "$SEL_COMMIT" ]]; then
+                    echo "Error: missing ffnvcodec repo/commit for FFVER=${FFVER} in $SCRIPT" >&2
+                    exit 1
+                fi
+                printf 'LIB\t%s\t%s\t%s\n' "$LIB_NAME" "$SEL_REPO" "$SEL_COMMIT"
+                EMITTED=1
+            else
+                LIB_REPO="${SCRIPT_REPO:-${SCRIPT_URL:-}}"
+                LIB_COMMIT="${SCRIPT_COMMIT:-${SCRIPT_REV:+r$SCRIPT_REV}}"
+                if [[ -n "$LIB_REPO" || -n "$LIB_COMMIT" ]]; then
+                    if [[ -z "$LIB_REPO" || -z "$LIB_COMMIT" ]]; then
+                        echo "Error: incomplete primary repo/commit in $SCRIPT (repo='$LIB_REPO', commit='$LIB_COMMIT')" >&2
+                        exit 1
+                    fi
+                    printf 'LIB\t%s\t%s\t%s\n' "$LIB_NAME" "$LIB_REPO" "$LIB_COMMIT"
+                    EMITTED=1
+                fi
+
+                IDX=2
+                while true; do
+                    REPO_VAR="SCRIPT_REPO${IDX}"
+                    URL_VAR="SCRIPT_URL${IDX}"
+                    COMMIT_VAR="SCRIPT_COMMIT${IDX}"
+                    REV_VAR="SCRIPT_REV${IDX}"
+                    SUB_REPO="${!REPO_VAR:-${!URL_VAR:-}}"
+                    SUB_REV="${!REV_VAR:-}"
+                    SUB_COMMIT="${!COMMIT_VAR:-${SUB_REV:+r$SUB_REV}}"
+                    if [[ -z "$SUB_REPO" && -z "$SUB_COMMIT" ]]; then
+                        break
+                    fi
+                    if [[ -z "$SUB_REPO" || -z "$SUB_COMMIT" ]]; then
+                        echo "Error: incomplete secondary repo/commit #${IDX} in $SCRIPT" >&2
+                        exit 1
+                    fi
+                    SUB_BASE="$(basename "${SUB_REPO%/}")"
+                    SUB_BASE="${SUB_BASE%.git}"
+                    SUB_NAME="${SUB_BASE,,}"
+                    printf 'LIB\t%s\t%s\t%s\n' "$SUB_NAME" "$SUB_REPO" "$SUB_COMMIT"
+                    EMITTED=1
+                    IDX=$((IDX + 1))
+                done
+            fi
+
+            if [[ "$EMITTED" -eq 0 ]]; then
+                echo "Error: enabled stage '$SCRIPT' has download commands but no SCRIPT_REPO/SCRIPT_COMMIT metadata" >&2
+                exit 1
+            fi
         )"
 
         if [[ -z "$META" ]]; then
             continue
         fi
 
-        IFS=$'\t' read -r STAGENAME DLHASH LIB_NAME LIB_REPO LIB_COMMIT <<<"$META"
-        SRC_TARBALL="${BTBN_DIR}/.cache/downloads/${STAGENAME}_${DLHASH}.tar.xz"
-        if [[ ! -f "$SRC_TARBALL" ]]; then
-            echo "Error: expected downloaded source tarball missing: $SRC_TARBALL" >&2
-            exit 1
-        fi
+        while IFS=$'\t' read -r KIND F1 F2 F3; do
+            if [[ "$KIND" == "STAGE" ]]; then
+                STAGENAME="$F1"
+                DLHASH="$F2"
+                KEEP_GIT="$F3"
+                SRC_TARBALL="${BTBN_DIR}/.cache/downloads/${STAGENAME}_${DLHASH}.tar.xz"
+                if [[ ! -f "$SRC_TARBALL" ]]; then
+                    echo "Error: expected downloaded source tarball missing: $SRC_TARBALL" >&2
+                    exit 1
+                fi
 
-        STAGED_TARBALL="${STAGE_ROOT}/ffmpeg-builds/.cache/downloads/${STAGENAME}_${DLHASH}.tar.xz"
-        REPACK_DIR="${WORKDIR}/repack-${STAGENAME}"
-        mkdir -p "$REPACK_DIR"
-        tar -xJf "$SRC_TARBALL" -C "$REPACK_DIR" --exclude='.git' --exclude='./.git' --exclude='*/.git'
-        tar -C "$REPACK_DIR" -I "xz -T0 -3" -cf "$STAGED_TARBALL" .
-        rm -rf -- "$REPACK_DIR"
-        ln -sf "${STAGENAME}_${DLHASH}.tar.xz" "${STAGE_ROOT}/ffmpeg-builds/.cache/downloads/${STAGENAME}.tar.xz"
-
-        if [[ -n "$LIB_REPO" && -n "$LIB_COMMIT" ]]; then
-            jq -nc \
-                --arg name "$LIB_NAME" \
-                --arg repo "$LIB_REPO" \
-                --arg commit "$LIB_COMMIT" \
-                '{ name: $name, repo: $repo, commit: $commit }' >> "$LIBRARIES_JSONL"
-        fi
+                STAGED_TARBALL="${STAGE_ROOT}/ffmpeg-builds/.cache/downloads/${STAGENAME}_${DLHASH}.tar.xz"
+                if [[ "$KEEP_GIT" -eq 1 ]]; then
+                    echo "    Keeping .git intact for ${STAGENAME}"
+                    cp -p "$SRC_TARBALL" "$STAGED_TARBALL"
+                else
+                    REPACK_DIR="${WORKDIR}/repack-${STAGENAME}"
+                    mkdir -p "$REPACK_DIR"
+                    tar -xJf "$SRC_TARBALL" -C "$REPACK_DIR" --exclude='.git' --exclude='./.git' --exclude='*/.git'
+                    tar -C "$REPACK_DIR" -I "xz -T0 -3" -cf "$STAGED_TARBALL" .
+                    rm -rf -- "$REPACK_DIR"
+                fi
+                ln -sf "${STAGENAME}_${DLHASH}.tar.xz" "${STAGE_ROOT}/ffmpeg-builds/.cache/downloads/${STAGENAME}.tar.xz"
+            elif [[ "$KIND" == "LIB" ]]; then
+                jq -nc \
+                    --arg name "$F1" \
+                    --arg repo "$F2" \
+                    --arg commit "$F3" \
+                    '{ name: $name, repo: $repo, commit: $commit }' >> "$LIBRARIES_JSONL"
+            fi
+        done <<<"$META"
     done
 )
 
@@ -252,7 +333,7 @@ if [[ -e "${STAGE_ROOT}/ffmpeg-builds/.cache/downloads/50-fdk-aac.tar.xz" ]]; th
     exit 1
 fi
 
-LIBRARIES_JSON="$(jq -s 'unique_by([.name, .repo, .commit]) | sort_by(.name)' "$LIBRARIES_JSONL")"
+LIBRARIES_JSON="$(jq -s 'unique_by([.repo, .commit]) | sort_by(.name)' "$LIBRARIES_JSONL")"
 LIB_COUNT="$(jq 'length' <<<"$LIBRARIES_JSON")"
 echo "==> Retained ${LIB_COUNT} enabled win64 gpl library entries"
 
@@ -311,4 +392,6 @@ if [[ "$UPDATE_JSON" -eq 1 && -f "$FFMPEG_JSON" ]]; then
         "$FFMPEG_JSON" > "$TMP_JSON"
     mv "$TMP_JSON" "$FFMPEG_JSON"
     echo "==> Updated ${FFMPEG_JSON} with ${LIB_COUNT} libraries and source_archive_sha256"
+    echo "WARNING: url, sha256, and source_archive_url in ${FFMPEG_JSON} were NOT modified." >&2
+    echo "         Verify they point to the permanent mirror release assets matching version '${FFMPEG_VERSION}'." >&2
 fi

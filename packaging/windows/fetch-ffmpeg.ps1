@@ -104,7 +104,8 @@ if (-not (Test-Path -LiteralPath $FfmpegJsonPath -PathType Leaf)) {
 
 $meta = Get-Content -LiteralPath $FfmpegJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
 foreach ($requiredField in @('version', 'url', 'sha256', 'source_archive_filename', 'source_archive_url', 'source_archive_sha256')) {
-    if ([string]::IsNullOrWhiteSpace($meta.$requiredField)) {
+    $prop = $meta.PSObject.Properties[$requiredField]
+    if ($null -eq $prop -or [string]::IsNullOrWhiteSpace([string]$prop.Value)) {
         throw "Missing required field '$requiredField' in $FfmpegJsonPath"
     }
 }
@@ -171,6 +172,12 @@ if ($cachedSourceArchive -ne $stagedSourcePath) {
 $stagedSourceHash = Get-FileSha256Lower -Path $stagedSourcePath
 if ($stagedSourceHash -ne $meta.source_archive_sha256.ToLowerInvariant()) {
     throw "Staged source archive SHA-256 mismatch: expected $($meta.source_archive_sha256), got $stagedSourceHash"
+}
+
+Write-Host "==> Checking FFmpeg version matches pinned '$($meta.version)'"
+$versionText = (Invoke-Native -FilePath $ffmpegExePath -Arguments @('-version')) -join "`n"
+if (-not $versionText.Contains($meta.version)) {
+    throw "Bundled ffmpeg.exe -version output does not contain expected pinned version '$($meta.version)':`n$versionText"
 }
 
 Write-Host '==> Checking FFmpeg filter support (ddagrab)'

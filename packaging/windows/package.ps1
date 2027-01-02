@@ -106,11 +106,13 @@ if (-not (Test-Path -LiteralPath $FfmpegJsonPath -PathType Leaf)) {
 }
 $ffmpegMeta = Get-Content -LiteralPath $FfmpegJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
 foreach ($requiredField in @('version', 'ffmpeg_commit', 'btbn_commit', 'source_archive_filename', 'source_archive_url', 'source_archive_sha256', 'license')) {
-    if ([string]::IsNullOrWhiteSpace($ffmpegMeta.$requiredField)) {
+    $prop = $ffmpegMeta.PSObject.Properties[$requiredField]
+    if ($null -eq $prop -or [string]::IsNullOrWhiteSpace([string]$prop.Value)) {
         throw "Missing required field '$requiredField' in $FfmpegJsonPath"
     }
 }
-if ($null -eq $ffmpegMeta.libraries -or @($ffmpegMeta.libraries).Count -eq 0) {
+$libsProp = $ffmpegMeta.PSObject.Properties['libraries']
+if ($null -eq $libsProp -or $null -eq $libsProp.Value -or @($libsProp.Value).Count -eq 0) {
     throw "FFmpeg manifest $FfmpegJsonPath must contain a non-empty 'libraries' list"
 }
 

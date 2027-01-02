@@ -32,6 +32,7 @@ env:
 jobs:
   package-windows:
     runs-on: windows-latest
+    timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
@@ -210,10 +211,10 @@ jobs:
             throw 'Expected x264 library entry in packaging/windows/ffmpeg.json'
           }
           $requiredMarkers = @(
-            'Ubuntu Font Licence',
+            'UBUNTU FONT LICENCE Version 1.0',
+            'SIL OPEN FONT LICENSE Version 1.1',
             'Source Foundry',
             'Bitstream',
-            'SIL Open Font License',
             'emoji-icon-font',
             $ffmpegMeta.version,
             $ffmpegMeta.ffmpeg_commit,
@@ -302,6 +303,8 @@ jobs:
             $pidsToWait = Get-ProcessTreePids -RootPid $proc.Id
             Write-Host "==> Terminating clipaz.exe process tree (PIDs: $($pidsToWait -join ', '))"
             & taskkill.exe /T /F /PID $proc.Id 2>&1 | Out-Null
+            # taskkill can exit non-zero if a child already exited; PID/mutex polling below enforces cleanup.
+            $global:LASTEXITCODE = 0
 
             $stopDeadline = (Get-Date).AddSeconds(30)
             while ((Get-Date) -lt $stopDeadline) {
